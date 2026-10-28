@@ -727,7 +727,7 @@ func (c *DBFT) newPrepareRequestAux(ts uint64, nonce uint64, txHashes []common.H
 	dbftBlock.transactions = c.sealingTransactions
 	ethBlock := dbftBlock.ToEthBlock()
 
-	state, result, err := c.chain.ProcessState(context.Background(), ethBlock, nil)
+	state, result, err := c.chain.ProcessState(context.Background(), ethBlock, nil, nil)
 	if err != nil {
 		log.Crit("failed to process state from proposal",
 			"err", err,

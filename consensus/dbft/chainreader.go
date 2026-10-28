@@ -23,7 +23,7 @@ type ChainHeaderReader interface {
 	GetBlockByNumber(uint64) *types.Block
 	StateAt(root common.Hash, number *big.Int, time uint64) (*state.StateDB, error)
 	VerifyBlock(block *types.Block, checkState bool) (*state.StateDB, *core.ProcessResult, error)
-	ProcessState(ctx context.Context, block *types.Block, statedb *state.StateDB) (*state.StateDB, *core.ProcessResult, error)
+	ProcessState(ctx context.Context, block *types.Block, statedb *state.StateDB, stats *core.ProcessStats) (*state.StateDB, *core.ProcessResult, error)
 
 	// Only for EVM context construction
 	Engine() consensus.Engine
