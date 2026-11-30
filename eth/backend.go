@@ -455,6 +455,19 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	}
 	eth.dbftSrv = dbftproto.New(ethapi.NewBlockChainAPI(eth.APIBackend), onPayload)
 	if bft != nil {
+		eth.dbftSrv.SetNodeInfoCallback(func() *dbftproto.NodeInfo {
+			status := bft.Status()
+			if status == nil {
+				return nil
+			}
+			return &dbftproto.NodeInfo{
+				Height: status.Height,
+				View:   status.View,
+				Index:  status.Index,
+				Role:   status.Role,
+			}
+		})
+
 		bft.WithEthAPIBackend(eth.APIBackend)
 		bft.WithBroadcast(eth.dbftSrv.BroadcastMessage)
 		bft.WithRequestTxs(eth.handler.RequestCachedTransactions)

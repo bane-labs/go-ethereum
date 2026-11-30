@@ -310,6 +310,14 @@ type zkFiles struct {
 	sevenMsgProvingKeyPath string
 }
 
+// dBFTStatus represents the current status of the dBFT engine.
+type dBFTStatus struct {
+	Height uint32 // The current block height of the dBFT engine.
+	View   uint   // The current view number of the dBFT engine.
+	Index  int    // The index of the current validator in the dBFT engine.
+	Role   string // The role of the current validator in the dBFT engine (Primary, Backup, or WatchOnly).
+}
+
 // New creates a DBFT proof-of-authority consensus engine with the initial
 // signers set to the ones provided by the user.
 func New(chainCfg *params.ChainConfig, _ ethdb.Database) (*DBFT, error) {
@@ -2961,4 +2969,27 @@ func unpackContractExecutionResult(res interface{}, result *core.ExecutionResult
 		}
 	}
 	return contractAbi.UnpackIntoInterface(&res, method, result.Return())
+}
+
+// Status returns the current status of the dBFT engine.
+func (c *DBFT) Status() *dBFTStatus {
+	if !c.dbftStarted.Load() {
+		return nil
+	}
+	var role string
+	switch {
+	case c.dbft.IsPrimary():
+		role = "Primary"
+	case c.dbft.Context.WatchOnly():
+		role = "WatchOnly"
+	default:
+		role = "Backup"
+	}
+
+	return &dBFTStatus{
+		Height: c.dbft.BlockIndex,
+		View:   uint(c.dbft.ViewNumber),
+		Index:  c.dbft.MyIndex,
+		Role:   role,
+	}
 }
