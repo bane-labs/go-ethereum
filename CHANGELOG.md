@@ -14,9 +14,9 @@ Follow the instructions below to upgrade your node from v0.6.2 to v0.7.0:
 3. Replace the old binary with the new binary.
 4. Execute offline PebbleDB migration with the following command:
    ```
-   ./geth db pebble-upgrade
+   ./geth db pebble-upgrade --datadir ./node-datadir
    ```
-5. For TestNet nodes only: don't remove DB; reinitialize DB using new binary and
+5. Don't remove DB; reinitialize DB using new binary and
    new genesis configuration file with the following command:
    ```
    ./geth init --datadir ./node-datadir ./config/genesis.json
@@ -29,6 +29,7 @@ Behaviour changes:
  * Remove BEACON/1 and add BEACON/3 protocol for blob bundle message (#664)
  * Deploy the same system contracts as Ethereum (#666)
  * Enable `NeoXPrepareRequestExtensionBlock` at height `11388000` on TestNet (#686)
+ * Enable `NeoXPrepareRequestExtensionBlock` at height `8530000` on MainNet (#690)
 
 Improvements:
  * Simplify the interface integration of dBFT library (#665)
