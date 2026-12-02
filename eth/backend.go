@@ -455,6 +455,8 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	}
 	eth.dbftSrv = dbftproto.New(ethapi.NewBlockChainAPI(eth.APIBackend), onPayload)
 	if bft != nil {
+		eth.dbftSrv.SetNodeInfoCallback(bft.Status)
+
 		bft.WithEthAPIBackend(eth.APIBackend)
 		bft.WithBroadcast(eth.dbftSrv.BroadcastMessage)
 		bft.WithRequestTxs(eth.handler.RequestCachedTransactions)

@@ -224,6 +224,7 @@ type DBFT struct {
 
 	dbft             *dbft.DBFT[common.Hash, *types.Transaction]
 	dbftStarted      atomic.Bool
+	status           atomic.Pointer[dbftproto.NodeInfo]
 	eventLoopRunning atomic.Bool
 	wg               sync.WaitGroup
 	blockQueue       *blockQueue
@@ -2252,6 +2253,7 @@ func (c *DBFT) Start(chain ChainHeaderReader, inserter ChainInsertFn, fs FSWrite
 			"last height", c.lastIndex,
 			"last timestamp", c.lastTimestamp)
 		c.dbft.Start(c.lastTimestamp * NsInS)
+		c.updateStatus()
 
 		c.wg.Add(1)
 		go func() {
@@ -2365,6 +2367,7 @@ func (c *DBFT) waitForNewSealingProposal(desiredHeight uint64, updateContext boo
 
 func (c *DBFT) eventLoop() {
 	c.eventLoopRunning.Store(true)
+	defer c.status.Store(nil)
 	log.Info("dBFT event loop started")
 
 events:
@@ -2470,6 +2473,7 @@ events:
 			c.handleChainBlock(latestBlock.Header, true)
 		}
 		newView := c.dbft.ViewNumber
+		c.updateStatus()
 		// If ChangeView has happened, we always need to wait for the new proposal
 		// from miner.
 		if newView > oldView {
@@ -2884,6 +2888,7 @@ func (c *DBFT) Close() error {
 		log.Info("Shutting down dBFT engine")
 		close(c.quit)
 		c.wg.Wait()
+		c.status.Store(nil)
 		close(c.dkgTaskExecutorCh)
 		close(c.dkgTaskWatcherCh)
 		c.scope.Close()
@@ -2961,4 +2966,37 @@ func unpackContractExecutionResult(res interface{}, result *core.ExecutionResult
 		}
 	}
 	return contractAbi.UnpackIntoInterface(&res, method, result.Return())
+}
+
+// Status returns the current status of the dBFT engine.
+func (c *DBFT) Status() *dbftproto.NodeInfo {
+	if !c.dbftStarted.Load() {
+		return nil
+	}
+	status := c.status.Load()
+	if status == nil {
+		return nil
+	}
+
+	snapshot := *status
+	return &snapshot
+}
+
+func (c *DBFT) updateStatus() {
+	var role string
+	switch {
+	case c.dbft.IsPrimary():
+		role = "Primary"
+	case c.dbft.Context.WatchOnly():
+		role = "WatchOnly"
+	default:
+		role = "Backup"
+	}
+
+	c.status.Store(&dbftproto.NodeInfo{
+		Height: c.dbft.BlockIndex,
+		View:   uint(c.dbft.ViewNumber),
+		Index:  c.dbft.MyIndex,
+		Role:   role,
+	})
 }
