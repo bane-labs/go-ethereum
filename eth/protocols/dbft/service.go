@@ -33,8 +33,8 @@ type NodeInfo struct {
 	Role   string `json:"role"`   // The role of the current validator in the dBFT engine (Primary, Backup, or WatchOnly).
 }
 
-// emptyNodeInfo is a placeholder for when the dbft node is not available.
-type emptyNodeInfo struct{}
+// emptyInfo is a placeholder for when the dbft node/peer has no info to provide.
+type emptyInfo struct{}
 
 // Service is the dbft network layer service.
 type Service struct {
@@ -72,11 +72,22 @@ func (s *Service) MakeProtocols() []p2p.Protocol {
 				if info := s.nodeInfoCallback(); info != nil {
 					return info
 				}
-				return emptyNodeInfo{}
+				return emptyInfo{}
 			}
-			return emptyNodeInfo{}
+			return emptyInfo{}
 		},
+		PeerInfo: s.PeerInfo,
 	}}
+}
+
+// PeerInfo retrieves the dbft metadata for a peer.
+func (s *Service) PeerInfo(id enode.ID) interface{} {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	if s.peers[id] != nil {
+		return emptyInfo{}
+	}
+	return nil
 }
 
 // Run is the peer-handling callback for p2p layer.
