@@ -224,6 +224,7 @@ type DBFT struct {
 
 	dbft             *dbft.DBFT[common.Hash, *types.Transaction]
 	dbftStarted      atomic.Bool
+	status           atomic.Pointer[dbftproto.NodeInfo]
 	eventLoopRunning atomic.Bool
 	wg               sync.WaitGroup
 	blockQueue       *blockQueue
@@ -308,14 +309,6 @@ type zkFiles struct {
 	oneMsgProvingKeyPath   string
 	twoMsgProvingKeyPath   string
 	sevenMsgProvingKeyPath string
-}
-
-// dBFTStatus represents the current status of the dBFT engine.
-type dBFTStatus struct {
-	Height uint32 // The current block height of the dBFT engine.
-	View   uint   // The current view number of the dBFT engine.
-	Index  int    // The index of the current validator in the dBFT engine.
-	Role   string // The role of the current validator in the dBFT engine (Primary, Backup, or WatchOnly).
 }
 
 // New creates a DBFT proof-of-authority consensus engine with the initial
@@ -2260,6 +2253,7 @@ func (c *DBFT) Start(chain ChainHeaderReader, inserter ChainInsertFn, fs FSWrite
 			"last height", c.lastIndex,
 			"last timestamp", c.lastTimestamp)
 		c.dbft.Start(c.lastTimestamp * NsInS)
+		c.updateStatus()
 
 		c.wg.Add(1)
 		go func() {
@@ -2373,6 +2367,7 @@ func (c *DBFT) waitForNewSealingProposal(desiredHeight uint64, updateContext boo
 
 func (c *DBFT) eventLoop() {
 	c.eventLoopRunning.Store(true)
+	defer c.status.Store(nil)
 	log.Info("dBFT event loop started")
 
 events:
@@ -2478,6 +2473,7 @@ events:
 			c.handleChainBlock(latestBlock.Header, true)
 		}
 		newView := c.dbft.ViewNumber
+		c.updateStatus()
 		// If ChangeView has happened, we always need to wait for the new proposal
 		// from miner.
 		if newView > oldView {
@@ -2892,6 +2888,7 @@ func (c *DBFT) Close() error {
 		log.Info("Shutting down dBFT engine")
 		close(c.quit)
 		c.wg.Wait()
+		c.status.Store(nil)
 		close(c.dkgTaskExecutorCh)
 		close(c.dkgTaskWatcherCh)
 		c.scope.Close()
@@ -2972,10 +2969,20 @@ func unpackContractExecutionResult(res interface{}, result *core.ExecutionResult
 }
 
 // Status returns the current status of the dBFT engine.
-func (c *DBFT) Status() *dBFTStatus {
+func (c *DBFT) Status() *dbftproto.NodeInfo {
 	if !c.dbftStarted.Load() {
 		return nil
 	}
+	status := c.status.Load()
+	if status == nil {
+		return nil
+	}
+
+	snapshot := *status
+	return &snapshot
+}
+
+func (c *DBFT) updateStatus() {
 	var role string
 	switch {
 	case c.dbft.IsPrimary():
@@ -2986,10 +2993,10 @@ func (c *DBFT) Status() *dBFTStatus {
 		role = "Backup"
 	}
 
-	return &dBFTStatus{
+	c.status.Store(&dbftproto.NodeInfo{
 		Height: c.dbft.BlockIndex,
 		View:   uint(c.dbft.ViewNumber),
 		Index:  c.dbft.MyIndex,
 		Role:   role,
-	}
+	})
 }
