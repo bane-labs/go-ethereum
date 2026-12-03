@@ -606,11 +606,12 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 		if len(code) > 0 && !(delegated && rules.IsPrague) {
 			return fmt.Errorf("%w: address %v, len(code): %d", ErrSenderNoEOA, msg.From.Hex(), len(code))
 		}
-		// Apply policy blacklist
-		var blocked = st.state.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(msg.From))
-		if blocked != (common.Hash{}) {
-			return fmt.Errorf("%w: address %v", ErrBlockedSender,
-				msg.From.Hex())
+		// Apply the NeoX policy blacklist on dBFT chains.
+		if st.evm.ChainConfig().DBFT != nil {
+			blocked := st.state.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(msg.From))
+			if blocked != (common.Hash{}) {
+				return fmt.Errorf("%w: address %v", ErrBlockedSender, msg.From.Hex())
+			}
 		}
 	}
 	// Make sure that transaction gasFeeCap is greater than the baseFee (post london)

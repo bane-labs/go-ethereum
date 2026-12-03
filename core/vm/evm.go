@@ -312,11 +312,7 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 
 	if isPrecompile {
 		ret, gas, err = RunPrecompiledContract(evm.StateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
-	} else if evm.StateDB.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(addr)) != (common.Hash{}) {
-		// The target address is blacklisted by policy, so revert directly.
-		ret, err = nil, ErrExecutionReverted
-	} else if evm.chainRules.IsPrague && evm.isBlacklistedDelegation(addr) {
-		// The target delegation is blacklisted by policy, so revert directly.
+	} else if evm.isBlacklisted(addr) {
 		ret, err = nil, ErrExecutionReverted
 	} else {
 		// Initialise a new contract and set the code that is to be used by the EVM.
@@ -370,11 +366,7 @@ func (evm *EVM) CallCode(caller common.Address, addr common.Address, input []byt
 	// It is allowed to call precompiles, even via delegatecall
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
 		ret, gas, err = RunPrecompiledContract(evm.StateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
-	} else if evm.StateDB.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(addr)) != (common.Hash{}) {
-		// The target address is blacklisted by policy, so revert directly.
-		ret, err = nil, ErrExecutionReverted
-	} else if evm.chainRules.IsPrague && evm.isBlacklistedDelegation(addr) {
-		// The target delegation is blacklisted by policy, so revert directly.
+	} else if evm.isBlacklisted(addr) {
 		ret, err = nil, ErrExecutionReverted
 	} else {
 		// Initialise a new contract and set the code that is to be used by the EVM.
@@ -417,11 +409,7 @@ func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address,
 	// It is allowed to call precompiles, even via delegatecall
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
 		ret, gas, err = RunPrecompiledContract(evm.StateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
-	} else if evm.StateDB.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(addr)) != (common.Hash{}) {
-		// The target address is blacklisted by policy, so revert directly.
-		ret, err = nil, ErrExecutionReverted
-	} else if evm.chainRules.IsPrague && evm.isBlacklistedDelegation(addr) {
-		// The target delegation is blacklisted by policy, so revert directly.
+	} else if evm.isBlacklisted(addr) {
 		ret, err = nil, ErrExecutionReverted
 	} else {
 		contract := NewContract(originCaller, caller, value, gas, evm.jumpDests)
@@ -470,11 +458,7 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
 		ret, gas, err = RunPrecompiledContract(evm.StateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
-	} else if evm.StateDB.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(addr)) != (common.Hash{}) {
-		// The target address is blacklisted by policy, so revert directly.
-		ret, err = nil, ErrExecutionReverted
-	} else if evm.chainRules.IsPrague && evm.isBlacklistedDelegation(addr) {
-		// The target delegation is blacklisted by policy, so revert directly.
+	} else if evm.isBlacklisted(addr) {
 		ret, err = nil, ErrExecutionReverted
 	} else {
 		contract := NewContract(caller, addr, new(uint256.Int), gas, evm.jumpDests)
@@ -738,6 +722,17 @@ func (evm *EVM) Create2(caller common.Address, code []byte, gas GasBudget, endow
 func (evm *EVM) isBlacklistedDelegation(addr common.Address) bool {
 	target, ok := types.ParseDelegation(evm.StateDB.GetCode(addr))
 	return ok && evm.StateDB.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(target)) != (common.Hash{})
+}
+
+// isBlacklisted applies policy checks only on dBFT chains.
+func (evm *EVM) isBlacklisted(addr common.Address) bool {
+	if evm.chainConfig.DBFT == nil {
+		return false
+	}
+	if evm.StateDB.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(addr)) != (common.Hash{}) {
+		return true
+	}
+	return evm.chainRules.IsPrague && evm.isBlacklistedDelegation(addr)
 }
 
 // resolveCode returns the code associated with the provided account. After
