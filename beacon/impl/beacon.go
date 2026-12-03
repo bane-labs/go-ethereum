@@ -105,7 +105,7 @@ func (b *Beacon) InsertBlock(block *types.Block) error {
 		return err
 	}
 	// Update the synchronizer if the EL chain is extended, here only evaluate the height.
-	if latest := b.chain.CurrentHeader(); latest.Number.Cmp(block.Number()) >= 0 {
+	if latest := b.chain.CurrentHeader(); b.synchronizer != nil && latest.Number.Cmp(block.Number()) >= 0 {
 		b.synchronizer.Update(b.chain.GetBlockByHash(latest.ParentHash), b.chain.GetBlockByHash(latest.Hash()))
 	}
 	return nil
@@ -119,6 +119,9 @@ func (b *Beacon) ForceBlock(block *types.Block) error {
 
 // InformNewBlock announces a new but not verifiable block to the synchronizer.
 func (b *Beacon) InformNewBlock(block *types.Block) error {
+	if b.synchronizer == nil {
+		return b.InsertBlock(block)
+	}
 	// Synchronizer only send supposed finalized block as latest block to EL, so that
 	// prevent reorg signals. The current EL will restart sync if there's a reorg.
 	err := b.synchronizer.NotifyNewHead(block)
@@ -144,12 +147,12 @@ func (b *Beacon) Mining() bool {
 
 // Syncing returns whether the beacon client is syncing.
 func (b *Beacon) Syncing() bool {
-	return b.synchronizer.Syncing()
+	return b.synchronizer != nil && b.synchronizer.Syncing()
 }
 
 // InitialSynced returns whether the beacon client has ever been synced, which means a round of light sync has been completed.
 func (b *Beacon) InitialSynced() bool {
-	return b.synchronizer.InitialSynced()
+	return b.synchronizer == nil || b.synchronizer.InitialSynced()
 }
 
 func (b *Beacon) SubscribeSyncingEvents(ch chan<- bool) event.Subscription {
@@ -224,7 +227,9 @@ func (b *Beacon) SubscribeBlobEvents(ch chan<- []common.Hash) event.Subscription
 func (b *Beacon) Close() error {
 	b.miner.Close()
 	b.blockFetcher.Stop()
-	b.synchronizer.Close()
+	if b.synchronizer != nil {
+		b.synchronizer.Close()
+	}
 	close(b.blockCh)
 	b.wg.Wait()
 
