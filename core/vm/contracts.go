@@ -176,8 +176,6 @@ var PrecompiledContractsPrague = PrecompiledContracts{
 
 var PrecompiledContractsBLS = PrecompiledContractsPrague
 
-var PrecompiledContractsVerkle = PrecompiledContractsBerlin
-
 // PrecompiledContractsOsaka contains the set of pre-compiled Ethereum
 // contracts used in the Osaka release.
 var PrecompiledContractsOsaka = PrecompiledContracts{
@@ -251,8 +249,6 @@ func init() {
 // precompile result cache, forks reusing a set share its cache entries.
 func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	switch {
-	case rules.IsUBT:
-		return &PrecompiledContractsVerkle
 	case rules.IsBogota:
 		return &PrecompiledContractsOsaka
 	case rules.IsOsaka:
@@ -1193,6 +1189,11 @@ func (c *bls12381G1MultiExp) Run(input []byte) ([]byte, error) {
 
 	// Compute r = e_0 * p_0 + e_1 * p_1 + ... + e_(k-1) * p_(k-1)
 	r := new(bls12381.G1Affine)
+	if k == 1 {
+		// Skip the Pippenger setup MultiExp would pay for one point.
+		r.ScalarMultiplication(&points[0], scalars[0].BigInt(new(big.Int)))
+		return encodePointG1(r), nil
+	}
 	r.MultiExp(points, scalars, ecc.MultiExpConfig{})
 
 	// Encode the G1 point to 128 bytes
@@ -1312,6 +1313,11 @@ func (c *bls12381G2MultiExp) Run(input []byte) ([]byte, error) {
 
 	// Compute r = e_0 * p_0 + e_1 * p_1 + ... + e_(k-1) * p_(k-1)
 	r := new(bls12381.G2Affine)
+	if k == 1 {
+		// Skip the Pippenger setup MultiExp would pay for one point.
+		r.ScalarMultiplication(&points[0], scalars[0].BigInt(new(big.Int)))
+		return encodePointG2(r), nil
+	}
 	r.MultiExp(points, scalars, ecc.MultiExpConfig{})
 
 	// Encode the G2 point to 256 bytes.
