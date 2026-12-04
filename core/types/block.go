@@ -629,6 +629,7 @@ func (b *Block) WithWithdrawals(withdrawals []*Withdrawal) *Block {
 		transactions: b.transactions,
 		uncles:       b.uncles,
 		accessList:   b.accessList,
+		txHash:       b.txHash,
 	}
 	if withdrawals != nil {
 		block.withdrawals = make([]*Withdrawal, len(withdrawals))
