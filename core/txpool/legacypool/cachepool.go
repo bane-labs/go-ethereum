@@ -144,9 +144,9 @@ func NewCache(config CacheConfig, chain BlockChain) *CachePool {
 // pool, specifically, whether it is a Legacy, AccessList or Dynamic transaction.
 func (pool *CachePool) Filter(tx *types.Transaction) bool {
 	if pool.FilterType(tx.Type()) {
-		// This system contract KeyManagementProxyHash will send transactions
-		// within the program, so it is excluded from consideration here.
-		if !antimev.IsEnvelope(tx) && tx.To().Cmp(systemcontracts.KeyManagementProxyHash) != 0 {
+		// Check if the transaction is an envelope transaction, or a DKG transaction, or other kinds of transaction.
+		// If AMEVCache ie enabled, then cache pool only accepts not-envelope transactions, and rejects transactions sent to KeyManagementProxyHash.
+		if !antimev.IsEnvelope(tx) && (tx.To() == nil || tx.To().Cmp(systemcontracts.KeyManagementProxyHash) != 0) {
 			return true
 		}
 	}

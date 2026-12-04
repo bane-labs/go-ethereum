@@ -320,8 +320,9 @@ func NewStatic(config Config, chain BlockChain) *LegacyPool {
 func (pool *LegacyPool) Filter(tx *types.Transaction) bool {
 	res := pool.FilterType(tx.Type())
 	if res && pool.config.AMEVCache {
-		// Check if the transaction is an envelope transaction
-		if !antimev.IsEnvelope(tx) && tx.To().Cmp(systemcontracts.KeyManagementProxyHash) != 0 {
+		// Check if the transaction is an envelope transaction, or a DKG transaction, or other kinds of transaction.
+		// If AMEVCache ie enabled, then legacy pool only accepts envelope transactions and transactions sent to KeyManagementProxyHash.
+		if !antimev.IsEnvelope(tx) && (tx.To() == nil || tx.To().Cmp(systemcontracts.KeyManagementProxyHash) != 0) {
 			res = false
 		}
 	}
