@@ -79,9 +79,7 @@ var (
 )
 
 const (
-	// txSubCap is the capacity of channel that receives transaction notifications from mempool
-	// (for pre-NeoXPrepareRequestExtension fork) or the channel that receives incoming blob
-	// commitment notifications from the blob pool (for post-NeoXPrepareRequestExtension fork).
+	// txSubCap is the capacity of channels receiving transaction or blob notifications.
 	txSubCap = 100
 	// msgsChCap is a capacity of channel that accepts consensus messages from
 	// dBFT protocol.
@@ -293,11 +291,10 @@ type DBFT struct {
 // config represents Engine configuration.
 type config struct {
 	*params.DBFTConfig
-	dkgEnablingHeight                     int64
-	antiMEVEnablingHeight                 int64
-	prepareRequestExtensionEnablingHeight int64
-	enforceECDSASignatures                bool
-	logLevel                              *zap.AtomicLevel
+	dkgEnablingHeight      int64
+	antiMEVEnablingHeight  int64
+	enforceECDSASignatures bool
+	logLevel               *zap.AtomicLevel
 }
 
 // zkFiles represents ZK-DKG configuration about R1CS and PK files.
@@ -315,10 +312,9 @@ type zkFiles struct {
 // signers set to the ones provided by the user.
 func New(chainCfg *params.ChainConfig, _ ethdb.Database) (*DBFT, error) {
 	cfg := &config{
-		DBFTConfig:                            chainCfg.DBFT,
-		dkgEnablingHeight:                     -1,
-		antiMEVEnablingHeight:                 -1,
-		prepareRequestExtensionEnablingHeight: -1,
+		DBFTConfig:            chainCfg.DBFT,
+		dkgEnablingHeight:     -1,
+		antiMEVEnablingHeight: -1,
 	}
 	if cfg.SecondsPerBlock == 0 {
 		return nil, errors.New("zero-period dBFT chain is not supported")
@@ -340,10 +336,6 @@ func New(chainCfg *params.ChainConfig, _ ethdb.Database) (*DBFT, error) {
 	if chainCfg.NeoXAMEVBlock != nil {
 		cfg.antiMEVEnablingHeight = chainCfg.NeoXAMEVBlock.Int64()
 	}
-	if chainCfg.NeoXPrepareRequestExtensionBlock != nil {
-		cfg.prepareRequestExtensionEnablingHeight = chainCfg.NeoXPrepareRequestExtensionBlock.Int64()
-	}
-
 	c := &DBFT{
 		config:       cfg,
 		signerConfig: types.LatestSigner(chainCfg),
@@ -653,11 +645,9 @@ func (c *DBFT) newBlockFromContextCb(ctx *dbft.Context[common.Hash, *types.Trans
 	}
 }
 
-// isPrepareRequestExtensionEnabled denotes whether extended format of PrepareRequest
-// should be used at the current dBFT context height. This method must only be called
-// by dBFT event loop since it performs access to the dBFT context.
+// isPrepareRequestExtensionEnabled reports whether the extended PrepareRequest format is used.
 func (c *DBFT) isPrepareRequestExtensionEnabled() bool {
-	return c.config.prepareRequestExtensionEnablingHeight >= 0 && int64(c.dbft.Context.BlockIndex) >= c.config.prepareRequestExtensionEnablingHeight
+	return true
 }
 
 // getVerifiedCb is a dbft library setting callback.
@@ -825,7 +815,7 @@ func (c *DBFT) newRecoveryMessageCb() dbft.RecoveryMessage[common.Hash, *types.T
 	h := big.NewInt(int64(c.dbft.Context.BlockIndex))
 	r := &recoveryMessage{
 		version:                              c.getBlockExtraVersion(h),
-		isNeoXPrepareRequestExtensionEnabled: c.chain.Config().IsNeoXPrepareRequestExtension,
+		isNeoXPrepareRequestExtensionEnabled: func(*big.Int) bool { return true },
 	}
 	return r
 }
@@ -2521,7 +2511,7 @@ func (c *DBFT) OnPayload(cp *dbftproto.Message) error {
 		return nil
 	}
 
-	p := payloadFromMessage(cp, c.getBlockExtraVersion, c.chain.Config().IsNeoXPrepareRequestExtension)
+	p := payloadFromMessage(cp, c.getBlockExtraVersion, func(*big.Int) bool { return true })
 	// decode payload data into message
 	if err := p.decodeData(); err != nil {
 		log.Info("can't decode payload data", "hash", cp.Hash(), "error", err)
