@@ -14,8 +14,8 @@ import (
 
 // Constants to match up protocol versions and messages
 const (
-	BEACON2 = 2
 	BEACON3 = 3
+	BEACON4 = 4
 )
 
 // ProtocolName is the official short name of the `beacon` protocol used during
@@ -24,11 +24,11 @@ const ProtocolName = "beacon"
 
 // ProtocolVersions are the supported versions of the `beacon` protocol (first
 // is primary).
-var ProtocolVersions = []uint{BEACON2, BEACON3}
+var ProtocolVersions = []uint{BEACON3, BEACON4}
 
 // protocolLengths are the number of implemented message corresponding to
 // different protocol versions.
-var protocolLengths = map[uint]uint64{BEACON2: 10, BEACON3: 12}
+var protocolLengths = map[uint]uint64{BEACON3: 12, BEACON4: 12}
 
 // maxMessageSize is the maximum cap on the size of a protocol message.
 const maxMessageSize = 10 * 1024 * 1024
@@ -97,14 +97,8 @@ func (p *NewBlockHashesPacket) Unpack() ([]common.Hash, []uint64) {
 	return hashes, numbers
 }
 
-// NewBlockPacket1 is the network packet for the block propagation message.
-type NewBlockPacket1 struct {
-	Block *types.Block
-	TD    *big.Int
-}
-
-// NewBlockPacket3 is the network packet for the block propagation message.
-type NewBlockPacket3 struct {
+// NewBlockPacket is the network packet for the block propagation message.
+type NewBlockPacket struct {
 	Block      *types.Block
 	TD         *big.Int
 	AccessList *bal.BlockAccessList // The accessList in the types.Block will not be encoded, so here we have added it separately.
@@ -223,11 +217,8 @@ func (*StatusPacket) Kind() byte   { return StatusMsg }
 func (*NewBlockHashesPacket) Name() string { return "NewBlockHashes" }
 func (*NewBlockHashesPacket) Kind() byte   { return NewBlockHashesMsg }
 
-func (*NewBlockPacket1) Name() string { return "NewBlock" }
-func (*NewBlockPacket1) Kind() byte   { return NewBlockMsg }
-
-func (*NewBlockPacket3) Name() string { return "NewBlock" }
-func (*NewBlockPacket3) Kind() byte   { return NewBlockMsg }
+func (*NewBlockPacket) Name() string { return "NewBlock" }
+func (*NewBlockPacket) Kind() byte   { return NewBlockMsg }
 
 func (*NewBlobsRootPacket) Name() string { return "NewBlobsRoot" }
 func (*NewBlobsRootPacket) Kind() byte   { return NewBlobsRootMsg }

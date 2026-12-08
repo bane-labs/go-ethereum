@@ -33,10 +33,7 @@ func (h *testBeaconHandler) PeerInfo(enode.ID) interface{}              { panic(
 
 func (h *testBeaconHandler) Handle(peer *beacon.Peer, packet beacon.Packet) error {
 	switch packet := packet.(type) {
-	case *beacon.NewBlockPacket1:
-		h.blockBroadcasts.Send(packet.Block)
-		return nil
-	case *beacon.NewBlockPacket3:
+	case *beacon.NewBlockPacket:
 		h.blockBroadcasts.Send(packet.Block)
 		return nil
 
@@ -77,8 +74,8 @@ func testBroadcastBlock(t *testing.T, peers, bcasts int) {
 		defer sourcePipe.Close()
 		defer sinkPipe.Close()
 
-		sourcePeer := beacon.NewPeer(beacon.BEACON2, p2p.NewPeerPipe(enode.ID{byte(i)}, "", nil, sourcePipe), sourcePipe)
-		sinkPeer := beacon.NewPeer(beacon.BEACON2, p2p.NewPeerPipe(enode.ID{0}, "", nil, sinkPipe), sinkPipe)
+		sourcePeer := beacon.NewPeer(beacon.BEACON4, p2p.NewPeerPipe(enode.ID{byte(i)}, "", nil, sourcePipe), sourcePipe)
+		sinkPeer := beacon.NewPeer(beacon.BEACON4, p2p.NewPeerPipe(enode.ID{0}, "", nil, sinkPipe), sinkPipe)
 		defer sourcePeer.Close()
 		defer sinkPeer.Close()
 
@@ -130,7 +127,7 @@ func testBroadcastBlock(t *testing.T, peers, bcasts int) {
 
 // Tests that a propagated malformed block (uncles or transactions don't match
 // with the hashes in the header) gets discarded and not broadcast forward.
-func TestBroadcastMalformedBlock(t *testing.T) { testBroadcastMalformedBlock(t, beacon.BEACON2) }
+func TestBroadcastMalformedBlock(t *testing.T) { testBroadcastMalformedBlock(t, beacon.BEACON4) }
 
 func testBroadcastMalformedBlock(t *testing.T, protocol uint) {
 	t.Parallel()

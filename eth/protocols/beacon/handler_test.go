@@ -56,7 +56,7 @@ func (b *testBackend) Handle(peer *Peer, packet Packet) error {
 }
 
 // Tests that blobs can be retrieved from a remote peer based on user queries.
-func TestGetBlobs(t *testing.T) { testGetBlobs(t, BEACON2) }
+func TestGetBlobs(t *testing.T) { testGetBlobs(t, BEACON4) }
 
 func testGetBlobs(t *testing.T, protocol uint) {
 	t.Parallel()
@@ -127,7 +127,7 @@ func TestHandleBlobsByRoot(t *testing.T) {
 
 	backend := &testBackend{}
 
-	peer, _ := newTestPeer("peer", BEACON2, backend)
+	peer, _ := newTestPeer("peer", BEACON4, backend)
 	defer peer.close()
 
 	// Create test blocks
