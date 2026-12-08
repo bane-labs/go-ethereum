@@ -86,17 +86,17 @@ func (h *beaconHandler) Handle(peer *beacon.Peer, packet beacon.Packet) error {
 	case *beacon.GetBatchBlobsPacket:
 		return h.handleGetBatchBlobsPacket(peer, packet)
 
-	case *beacon.GetCachedTransactionsPacket:
-		return h.handleGetCachedTransactionsPacket(peer, packet)
+	case *beacon.GetPendingTransactionsPacket:
+		return h.handleGetPendingTransactionsPacket(peer, packet)
 
-	case *beacon.CachedTransactionsPacket:
-		return h.handleCachedTransactions(peer, packet)
+	case *beacon.PendingTransactionsPacket:
+		return h.handlePendingTransactions(peer, packet)
 
-	case *beacon.GetCachedBlobsPacket:
-		return h.handleGetCachedBlobsPacket(peer, packet)
+	case *beacon.GetPendingBlobsPacket:
+		return h.handleGetPendingBlobsPacket(peer, packet)
 
-	case *beacon.CachedBlobsPacket:
-		return h.handleCachedBlobs(peer, packet)
+	case *beacon.PendingBlobsPacket:
+		return h.handlePendingBlobs(peer, packet)
 
 	default:
 		return fmt.Errorf("unexpected beacon packet type: %T", packet)
@@ -399,10 +399,10 @@ func (h *beaconHandler) selectBlobTransferPeers(excludePeer *string) []*beaconPe
 	return transfer
 }
 
-// handleGetCachedTransactionsPacket is CL-level search for transactions by hash. It extends
+// handleGetPendingTransactionsPacket is CL-level search for transactions by hash. It extends
 // the EL transaction retrieval by taking pending payloads into consideration. This is
 // useful for BFT consensus to find missing transactions during block processing.
-func (h *beaconHandler) handleGetCachedTransactionsPacket(peer *beacon.Peer, packet *beacon.GetCachedTransactionsPacket) error {
+func (h *beaconHandler) handleGetPendingTransactionsPacket(peer *beacon.Peer, packet *beacon.GetPendingTransactionsPacket) error {
 	// Gather transactions until the fetch or network limits is reached
 	var (
 		bytes   int
@@ -410,7 +410,7 @@ func (h *beaconHandler) handleGetCachedTransactionsPacket(peer *beacon.Peer, pac
 		txs     []rlp.RawValue
 		lookups int
 	)
-	for _, hash := range packet.GetCachedTransactionsRequest {
+	for _, hash := range packet.GetPendingTransactionsRequest {
 		if bytes >= softResponseLimit || len(txs) >= maxTxServe || lookups >= 2*maxTxServe {
 			break
 		}
@@ -435,14 +435,14 @@ func (h *beaconHandler) handleGetCachedTransactionsPacket(peer *beacon.Peer, pac
 		txs = append(txs, encoded)
 		bytes += len(encoded)
 	}
-	return peer.ReplyCachedTransactionsRLP(packet.RequestId, hashes, txs)
+	return peer.ReplyPendingTransactionsRLP(packet.RequestId, hashes, txs)
 }
 
-func (h *beaconHandler) handleCachedTransactions(peer *beacon.Peer, packet *beacon.CachedTransactionsPacket) error {
+func (h *beaconHandler) handlePendingTransactions(peer *beacon.Peer, packet *beacon.PendingTransactionsPacket) error {
 	// If we receive any blob transactions missing sidecars, or with
 	// sidecars that don't correspond to the versioned hashes reported
 	// in the header, disconnect from the sending peer.
-	for _, tx := range packet.CachedTransactionsResponse {
+	for _, tx := range packet.PendingTransactionsResponse {
 		if tx.Type() == types.BlobTxType {
 			if tx.BlobTxSidecar() == nil {
 				return errors.New("received sidecar-less blob transaction")
@@ -452,11 +452,11 @@ func (h *beaconHandler) handleCachedTransactions(peer *beacon.Peer, packet *beac
 			}
 		}
 	}
-	h.beacon.NotifyTransactions(packet.CachedTransactionsResponse)
+	h.beacon.NotifyTransactions(packet.PendingTransactionsResponse)
 	return nil
 }
 
-func (h *beaconHandler) handleGetCachedBlobsPacket(peer *beacon.Peer, packet *beacon.GetCachedBlobsPacket) error {
+func (h *beaconHandler) handleGetPendingBlobsPacket(peer *beacon.Peer, packet *beacon.GetPendingBlobsPacket) error {
 	// Try to find the blob sidecar from the CL until the fetch or network limits is reached.
 	var (
 		bytes   int
@@ -464,7 +464,7 @@ func (h *beaconHandler) handleGetCachedBlobsPacket(peer *beacon.Peer, packet *be
 		bundle  engine.BlobsBundle
 		lookups int
 	)
-	for _, hash := range packet.GetCachedBlobsRequest {
+	for _, hash := range packet.GetPendingBlobsRequest {
 		if bytes >= softResponseLimit || len(bundle.Blobs) >= maxBlobsServe || lookups >= 2*maxBlobsServe {
 			break
 		}
@@ -483,15 +483,15 @@ func (h *beaconHandler) handleGetCachedBlobsPacket(peer *beacon.Peer, packet *be
 		}
 	}
 
-	return peer.ReplyCachedBlobs(packet.RequestId, hashes, &bundle)
+	return peer.ReplyPendingBlobs(packet.RequestId, hashes, &bundle)
 }
 
-func (h *beaconHandler) handleCachedBlobs(peer *beacon.Peer, packet *beacon.CachedBlobsPacket) error {
+func (h *beaconHandler) handlePendingBlobs(peer *beacon.Peer, packet *beacon.PendingBlobsPacket) error {
 	// Notify the CL of the received blobs.
 	bundle := engine.BlobsBundle{
-		Blobs:       packet.CachedBlobsResponse.Blobs,
-		Commitments: packet.CachedBlobsResponse.Commitments,
-		Proofs:      packet.CachedBlobsResponse.Proofs,
+		Blobs:       packet.PendingBlobsResponse.Blobs,
+		Commitments: packet.PendingBlobsResponse.Commitments,
+		Proofs:      packet.PendingBlobsResponse.Proofs,
 	}
 	// Validate the received blobs against the commitments and proofs before notifying the CL.
 	if len(bundle.Blobs) != len(bundle.Commitments) {

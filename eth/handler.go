@@ -1035,7 +1035,7 @@ func (h *handler) RequestCachedBlobs(versionedHashed []common.Hash) {
 			if peer.Version() < beaconproto.BEACON3 {
 				continue
 			}
-			err := peer.RequestCachedBlobs(hash[start:stop])
+			err := peer.RequestPendingBlobs(hash[start:stop])
 			if err != nil {
 				log.Error("Failed to request blobs", "hash", hash, "peer", peer.ID(), "error", err)
 			}

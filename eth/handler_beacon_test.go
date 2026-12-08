@@ -241,13 +241,13 @@ func TestHandleCachedBlobsValidBundle(t *testing.T) {
 
 	notifier := &testBeaconNotifier{}
 	h := &beaconHandler{beacon: notifier}
-	packet := &beacon.CachedBlobsPacket{CachedBlobsResponse: beacon.CachedBlobsResponse{
+	packet := &beacon.PendingBlobsPacket{PendingBlobsResponse: beacon.PendingBlobsResponse{
 		Blobs:       bundle.Blobs,
 		Commitments: bundle.Commitments,
 		Proofs:      bundle.Proofs,
 	}}
-	if err := h.handleCachedBlobs(nil, packet); err != nil {
-		t.Fatalf("valid cached blob bundle rejected: %v", err)
+	if err := h.handlePendingBlobs(nil, packet); err != nil {
+		t.Fatalf("valid pending blob bundle rejected: %v", err)
 	}
 	if notifier.bundle == nil {
 		t.Fatal("beacon notifier did not receive valid blob bundle")

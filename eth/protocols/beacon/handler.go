@@ -85,29 +85,29 @@ type Decoder interface {
 }
 
 var beacon3 = map[uint64]msgHandler{
-	NewBlockHashesMsg:        handleNewBlockhashes,
-	NewBlockMsg:              handleNewBlock,
-	NewBlobsRootMsg:          handleNewBlobsRoot,
-	GetBlobsMsg:              handleGetBlobs,
-	BlobsMsg:                 handleBlobs,
-	GetBatchBlobsMsg:         handleGetBatchBlobs,
-	BatchBlobsMsg:            handleBatchBlobs,
-	GetCachedTransactionsMsg: handleGetCachedTransactions,
-	CachedTransactionsMsg:    handleCachedTransactions,
-	GetCachedBlobsMsg:        handleGetCachedBlobs,
-	CachedBlobsMsg:           handleCachedBlobs,
+	NewBlockHashesMsg:         handleNewBlockhashes,
+	NewBlockMsg:               handleNewBlock,
+	NewBlobsRootMsg:           handleNewBlobsRoot,
+	GetBlobsMsg:               handleGetBlobs,
+	BlobsMsg:                  handleBlobs,
+	GetBatchBlobsMsg:          handleGetBatchBlobs,
+	BatchBlobsMsg:             handleBatchBlobs,
+	GetPendingTransactionsMsg: handleGetPendingTransactions,
+	PendingTransactionsMsg:    handlePendingTransactions,
+	GetPendingBlobsMsg:        handleGetPendingBlobs,
+	PendingBlobsMsg:           handlePendingBlobs,
 }
 
 var beacon4 = map[uint64]msgHandler{
-	NewBlockHashesMsg: handleNewBlockhashes,
-	NewBlockMsg:       handleNewBlock,
-	NewBlobsRootMsg:   handleNewBlobsRoot,
-	GetBlobsMsg:       handleGetBlobs,
-	BlobsMsg:          handleBlobs,
-	GetBatchBlobsMsg:  handleGetBatchBlobs,
-	BatchBlobsMsg:     handleBatchBlobs,
-	GetCachedBlobsMsg: handleGetCachedBlobs,
-	CachedBlobsMsg:    handleCachedBlobs,
+	NewBlockHashesMsg:  handleNewBlockhashes,
+	NewBlockMsg:        handleNewBlock,
+	NewBlobsRootMsg:    handleNewBlobsRoot,
+	GetBlobsMsg:        handleGetBlobs,
+	BlobsMsg:           handleBlobs,
+	GetBatchBlobsMsg:   handleGetBatchBlobs,
+	BatchBlobsMsg:      handleBatchBlobs,
+	GetPendingBlobsMsg: handleGetPendingBlobs,
+	PendingBlobsMsg:    handlePendingBlobs,
 }
 
 // handleMessage is invoked whenever an inbound message is received from a

@@ -291,59 +291,59 @@ func (p *Peer) AsyncSendNewBlobsRoot(hash common.Hash) {
 	}
 }
 
-// ReplyCachedTransactionsRLP is the response to RequestCachedTransactions.
-func (p *Peer) ReplyCachedTransactionsRLP(id uint64, hashes []common.Hash, txs []rlp.RawValue) error {
-	return p2p.Send(p.rw, CachedTransactionsMsg, &CachedTransactionsRLPPacket{
-		RequestId:                     id,
-		CachedTransactionsRLPResponse: txs,
+// ReplyPendingTransactionsRLP is the response to RequestPendingTransactions.
+func (p *Peer) ReplyPendingTransactionsRLP(id uint64, hashes []common.Hash, txs []rlp.RawValue) error {
+	return p2p.Send(p.rw, PendingTransactionsMsg, &PendingTransactionsRLPPacket{
+		RequestId:                      id,
+		PendingTransactionsRLPResponse: txs,
 	})
 }
 
-// RequestCachedTransactions fetches a batch of cached transactions from a remote node.
-func (p *Peer) RequestCachedTransactions(hashes []common.Hash) error {
-	p.Log().Debug("Fetching batch of cached transactions", "count", len(hashes))
+// RequestPendingTransactions fetches a batch of pending transactions from a remote node.
+func (p *Peer) RequestPendingTransactions(hashes []common.Hash) error {
+	p.Log().Debug("Fetching batch of pending transactions", "count", len(hashes))
 	id := rand.Uint64()
 
 	p.tracker.Track(tracker.Request{
 		ID:       id,
-		ReqCode:  GetCachedTransactionsMsg,
-		RespCode: CachedTransactionsMsg,
+		ReqCode:  GetPendingTransactionsMsg,
+		RespCode: PendingTransactionsMsg,
 		Size:     len(hashes),
 	})
-	return p2p.Send(p.rw, GetCachedTransactionsMsg, &GetCachedTransactionsPacket{
-		RequestId:                    id,
-		GetCachedTransactionsRequest: hashes,
+	return p2p.Send(p.rw, GetPendingTransactionsMsg, &GetPendingTransactionsPacket{
+		RequestId:                     id,
+		GetPendingTransactionsRequest: hashes,
 	})
 }
 
-// ReplyCachedBlobsRLP is the response to RequestCachedBlobs.
-func (p *Peer) ReplyCachedBlobs(id uint64, hashes []common.Hash, bundle *engine.BlobsBundle) error {
-	res := CachedBlobsResponse{
+// ReplyPendingBlobsRLP is the response to RequestPendingBlobs.
+func (p *Peer) ReplyPendingBlobs(id uint64, hashes []common.Hash, bundle *engine.BlobsBundle) error {
+	res := PendingBlobsResponse{
 		Commitments: bundle.Commitments,
 		Blobs:       bundle.Blobs,
 		Proofs:      bundle.Proofs,
 	}
 
-	return p2p.Send(p.rw, CachedBlobsMsg, &CachedBlobsPacket{
-		RequestId:           id,
-		CachedBlobsResponse: res,
+	return p2p.Send(p.rw, PendingBlobsMsg, &PendingBlobsPacket{
+		RequestId:            id,
+		PendingBlobsResponse: res,
 	})
 }
 
-// RequestCachedBlobs fetches a batch of cached blobs from a remote node.
-func (p *Peer) RequestCachedBlobs(hashes []common.Hash) error {
-	p.Log().Debug("Fetching batch of cached blobs", "count", len(hashes))
+// RequestPendingBlobs fetches a batch of pending blobs from a remote node.
+func (p *Peer) RequestPendingBlobs(hashes []common.Hash) error {
+	p.Log().Debug("Fetching batch of pending blobs", "count", len(hashes))
 	id := rand.Uint64()
 
 	p.tracker.Track(tracker.Request{
 		ID:       id,
-		ReqCode:  GetCachedBlobsMsg,
-		RespCode: CachedBlobsMsg,
+		ReqCode:  GetPendingBlobsMsg,
+		RespCode: PendingBlobsMsg,
 		Size:     len(hashes),
 	})
-	return p2p.Send(p.rw, GetCachedBlobsMsg, &GetCachedBlobsPacket{
-		RequestId:             id,
-		GetCachedBlobsRequest: hashes,
+	return p2p.Send(p.rw, GetPendingBlobsMsg, &GetPendingBlobsPacket{
+		RequestId:              id,
+		GetPendingBlobsRequest: hashes,
 	})
 }
 

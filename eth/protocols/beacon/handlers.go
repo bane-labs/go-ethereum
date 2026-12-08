@@ -139,23 +139,23 @@ func handleBatchBlobs(backend Backend, msg Decoder, peer *Peer) error {
 	return nil
 }
 
-func handleGetCachedTransactions(backend Backend, msg Decoder, peer *Peer) error {
-	req := new(GetCachedTransactionsPacket)
+func handleGetPendingTransactions(backend Backend, msg Decoder, peer *Peer) error {
+	req := new(GetPendingTransactionsPacket)
 	if err := msg.Decode(req); err != nil {
-		return fmt.Errorf("msg %v, decode err: %v", GetCachedTransactionsMsg, err)
+		return fmt.Errorf("msg %v, decode err: %v", GetPendingTransactionsMsg, err)
 	}
 
-	log.Debug("Receive GetCachedTransactions request", "from", peer.id, "req", req)
+	log.Debug("Receive GetPendingTransactions request", "from", peer.id, "req", req)
 
 	return backend.Handle(peer, req)
 }
 
-func handleCachedTransactions(backend Backend, msg Decoder, peer *Peer) error {
-	res := new(CachedTransactionsPacket)
+func handlePendingTransactions(backend Backend, msg Decoder, peer *Peer) error {
+	res := new(PendingTransactionsPacket)
 	if err := msg.Decode(res); err != nil {
 		return fmt.Errorf("%w: message %v: %v", errDecode, msg, err)
 	}
-	for i, tx := range res.CachedTransactionsResponse {
+	for i, tx := range res.PendingTransactionsResponse {
 		// Validate and mark the remote transaction
 		if tx == nil {
 			return fmt.Errorf("%w: transaction %d is nil", errDecode, i)
@@ -163,38 +163,38 @@ func handleCachedTransactions(backend Backend, msg Decoder, peer *Peer) error {
 	}
 	tresp := tracker.Response{
 		ID:      res.RequestId,
-		MsgCode: CachedTransactionsMsg,
-		Size:    len(res.CachedTransactionsResponse),
+		MsgCode: PendingTransactionsMsg,
+		Size:    len(res.PendingTransactionsResponse),
 	}
 	if err := peer.tracker.Fulfil(tresp); err != nil {
-		return fmt.Errorf("CachedTransactions: %w", err)
+		return fmt.Errorf("PendingTransactions: %w", err)
 	}
-	log.Debug("Receive CachedTransactions response", "from", peer.id, "requestId", res.RequestId, "transactions", len(res.CachedTransactionsResponse))
+	log.Debug("Receive PendingTransactions response", "from", peer.id, "requestId", res.RequestId, "transactions", len(res.PendingTransactionsResponse))
 	return backend.Handle(peer, res)
 }
 
-func handleGetCachedBlobs(backend Backend, msg Decoder, peer *Peer) error {
-	req := new(GetCachedBlobsPacket)
+func handleGetPendingBlobs(backend Backend, msg Decoder, peer *Peer) error {
+	req := new(GetPendingBlobsPacket)
 	if err := msg.Decode(req); err != nil {
-		return fmt.Errorf("msg %v, decode err: %v", GetCachedBlobsMsg, err)
+		return fmt.Errorf("msg %v, decode err: %v", GetPendingBlobsMsg, err)
 	}
-	log.Debug("Receive GetCachedBlobs request", "from", peer.id, "req", req)
+	log.Debug("Receive GetPendingBlobs request", "from", peer.id, "req", req)
 	return backend.Handle(peer, req)
 }
 
-func handleCachedBlobs(backend Backend, msg Decoder, peer *Peer) error {
-	res := new(CachedBlobsPacket)
+func handlePendingBlobs(backend Backend, msg Decoder, peer *Peer) error {
+	res := new(PendingBlobsPacket)
 	if err := msg.Decode(res); err != nil {
 		return fmt.Errorf("%w: message %v: %v", errDecode, msg, err)
 	}
 	tresp := tracker.Response{
 		ID:      res.RequestId,
-		MsgCode: CachedBlobsMsg,
-		Size:    len(res.CachedBlobsResponse.Blobs),
+		MsgCode: PendingBlobsMsg,
+		Size:    len(res.PendingBlobsResponse.Blobs),
 	}
 	if err := peer.tracker.Fulfil(tresp); err != nil {
-		return fmt.Errorf("CachedBlobs: %w", err)
+		return fmt.Errorf("PendingBlobs: %w", err)
 	}
-	log.Debug("Receive CachedBlobs response", "from", peer.id, "requestId", res.RequestId, "blobs", len(res.CachedBlobsResponse.Blobs))
+	log.Debug("Receive PendingBlobs response", "from", peer.id, "requestId", res.RequestId, "blobs", len(res.PendingBlobsResponse.Blobs))
 	return backend.Handle(peer, res)
 }
