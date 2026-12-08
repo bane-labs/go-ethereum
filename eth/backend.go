@@ -59,6 +59,7 @@ import (
 	dbftproto "github.com/ethereum/go-ethereum/eth/protocols/dbft"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/eth/protocols/snap"
+	"github.com/ethereum/go-ethereum/eth/protocols/webtx"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/eth/verifier"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -272,7 +273,6 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 			StateHistory:            config.StateHistory,
 			TrienodeHistory:         config.TrienodeHistory,
 			NodeFullValueCheckpoint: config.NodeFullValueCheckpoint,
-			BinTrieGroupDepth:       config.BinTrieGroupDepth,
 			StateScheme:             scheme,
 			HistoryPolicy:           histPolicy,
 			TxLookupLimit:           int64(min(config.TransactionHistory, math.MaxInt64)),
@@ -282,7 +282,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 			// Enables file journaling for the trie database. The journal files will be stored
 			// within the data directory. The corresponding paths will be either:
 			// - DATADIR/triedb/merkle.journal
-			// - DATADIR/triedb/verkle.journal
+			// - DATADIR/triedb/pbt.journal
 			TrieJournalDirectory: stack.ResolvePath("triedb"),
 			SlowBlockThreshold:   config.SlowBlockThreshold,
 
@@ -314,9 +314,6 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	}
 	if config.OverrideBPO2 != nil {
 		overrides.OverrideBPO2 = config.OverrideBPO2
-	}
-	if config.OverrideUBT != nil {
-		overrides.OverrideUBT = config.OverrideUBT
 	}
 	options.Overrides = &overrides
 
@@ -487,7 +484,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	}
 	eth.internalRPC = stack.Attach()
 	eth.beacon = beaconImpl.New(eth, eth.Downloader(), eth.internalRPC, eth.feeRecipient, eth.shouldPreserve, txCacheFilter, blobCacheFilter)
-	eth.handler.connectBeacon(eth.beacon)
+	eth.handler.connectBeacon(eth.beacon, bft != nil)
 	// Since we have a beacon client, we use it to fetch blobs and forget about the blob pool.
 	eth.filesystem.SetGetBlobFn(func(hash common.Hash) (kzg4844.Blob, kzg4844.Commitment, []kzg4844.Proof, error) {
 		var blobData kzg4844.Blob
@@ -509,16 +506,17 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	})
 
 	// This syncing check is only for dBFT
-	bftSyncing := func() bool {
-		log.Debug("Syncing status", "initialized", eth.beacon.InitialSynced(), "beacon", eth.beacon.Syncing(), "eth", eth.Syncing())
-		// Ignore the beacon syncing status after the initial sync, to prevent blocking expected dBFT message handling.
-		return !eth.beacon.InitialSynced() || eth.Syncing()
-	}
+	syncing := func() bool { return eth.Syncing() }
 	if bft != nil {
+		syncing = func() bool {
+			log.Debug("Syncing status", "initialized", eth.beacon.InitialSynced(), "beacon", eth.beacon.Syncing(), "eth", eth.Syncing())
+			// Ignore beacon syncing after the initial sync to avoid blocking dBFT messages.
+			return !eth.beacon.InitialSynced() || eth.Syncing()
+		}
 		// Connect BFT to beacon protocol
-		bft.WithBeacon(eth.beacon, bftSyncing)
+		bft.WithBeacon(eth.beacon, syncing)
 	}
-	eth.APIBackend.extVerifier.WithSyncing(bftSyncing)
+	eth.APIBackend.extVerifier.WithSyncing(syncing)
 
 	// Successful startup; push a marker and check previous unclean shutdowns.
 	eth.shutdownTracker.MarkStartup()
@@ -745,6 +743,7 @@ func (s *Ethereum) Protocols() []p2p.Protocol {
 		advertiseV2 := dl.SnapSyncVersion() == snap.SNAP2 || dl.ConfigSyncMode() != ethconfig.SnapSync
 		protos = append(protos, snap.MakeProtocols((*snapHandler)(s.handler), advertiseV2)...)
 	}
+	protos = append(protos, webtx.NewProtocol(s.handler.txpool))
 	protos = append(protos, s.dbftSrv.MakeProtocols()...)
 	return protos
 }

@@ -330,9 +330,11 @@ func newHandler(config *handlerConfig) (*handler, error) {
 }
 
 // connectBeacon connects beacon client to the protocols, and inits its handler.
-func (h *handler) connectBeacon(beacon Beacon) {
+func (h *handler) connectBeacon(beacon Beacon, enableSync bool) {
 	h.beacon = beacon
-	h.beacon.StartSynchronizer(h.downloader.BeaconLightSync)
+	if enableSync {
+		h.beacon.StartSynchronizer(h.downloader.BeaconLightSync)
+	}
 	h.beacon.StartBlockFetcher(h.BroadcastBlock, h.removePeer, beaconfetch.Fetcher{
 		FetchHeader: h.fetchHeader,
 		FetchBodies: h.fetchBodies,
