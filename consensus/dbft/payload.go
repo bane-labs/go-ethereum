@@ -18,13 +18,12 @@ type (
 	messageType byte
 
 	message struct {
-		Type                                 messageType
-		BlockIndex                           uint64
-		ValidatorIndex                       byte
-		ViewNumber                           byte
-		msgPayload                           interface{}
-		getBlockExtraVersion                 func(*big.Int) dbftutil.ExtraVersion
-		isNeoXPrepareRequestExtensionEnabled func(height *big.Int) bool
+		Type                 messageType
+		BlockIndex           uint64
+		ValidatorIndex       byte
+		ViewNumber           byte
+		msgPayload           interface{}
+		getBlockExtraVersion func(*big.Int) dbftutil.ExtraVersion
 	}
 
 	// messageAux is an auxiliary structure for message RLP encoding.
@@ -197,10 +196,7 @@ func (m *message) DecodeRLP(s *rlp.Stream) error {
 			newViewNumber: m.ViewNumber + 1,
 		}
 	case prepareRequestType:
-		req := &prepareRequest{
-			extended: m.isNeoXPrepareRequestExtensionEnabled(h),
-		}
-		m.msgPayload = req
+		m.msgPayload = new(prepareRequest)
 	case prepareResponseType:
 		m.msgPayload = new(prepareResponse)
 	case preCommitType:
@@ -213,8 +209,7 @@ func (m *message) DecodeRLP(s *rlp.Stream) error {
 		m.msgPayload = new(recoveryRequest)
 	case recoveryMessageType:
 		m.msgPayload = &recoveryMessage{
-			version:                              m.getBlockExtraVersion(h),
-			isNeoXPrepareRequestExtensionEnabled: m.isNeoXPrepareRequestExtensionEnabled,
+			version: m.getBlockExtraVersion(h),
 		}
 	default:
 		err := fmt.Errorf("invalid type: 0x%02x", byte(m.Type))

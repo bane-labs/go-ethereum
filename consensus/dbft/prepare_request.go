@@ -12,12 +12,7 @@ import (
 // prepareRequest represents dBFT prepareRequest message.
 type prepareRequest struct {
 	SealingProposal *types.Header
-
-	// extended denotes whether prepareRequest holds the whole set of transactions
-	// instead of the hashes only.
-	extended bool
-	TxHashes []common.Hash
-	Txs      []*types.Transaction
+	Txs             []*types.Transaction
 
 	// Fields that should be included into PrepareRequest for its verification for
 	// pre-NeoXAMEV fork. Starting from NeoXAMEV+1 height these fields are filled
@@ -44,25 +39,10 @@ func (p *prepareRequest) Transactions() ([]*types.Transaction, map[common.Hash]i
 	return p.Txs, p.missingTxs
 }
 
-// prepareRequestV0Aux represents an auxiluary structure for RLP prepareRequest
-// marshalling. It holds dBFT prepareRequest message with shortened
-// (hashes only) transaction info.
-type prepareRequestV0Aux struct {
-	SealingProposal *types.Header
-	TxHashes        []common.Hash
-
-	// Fields that should be included into PrepareRequest for its verification for
-	// pre-NeoXAMEV fork. Starting from NeoXAMEV+1 height these fields are filled
-	// only if multisignature signing scheme is enforced, hence marked as optional
-	// for RLP serialization.
-	ParentSealHashV0 common.Hash `rlp:"optional"`
-	ParentExtra      []byte      `rlp:"optional"`
-}
-
-// prepareRequestV1Aux represents an auxiluary structure for RLP prepareRequest
+// prepareRequestAux represents an auxiluary structure for RLP prepareRequest
 // marshalling. It holds dBFT prepareRequest message with extended transaction
 // info (the full list of transactions instead of hashes only).
-type prepareRequestV1Aux struct {
+type prepareRequestAux struct {
 	SealingProposal *types.Header
 	Txs             []*types.Transaction
 
@@ -76,41 +56,22 @@ type prepareRequestV1Aux struct {
 
 // DecodeRLP decodes prepareRequest from RLP.
 func (m *prepareRequest) DecodeRLP(s *rlp.Stream) error {
-	if m.extended {
-		var aux prepareRequestV1Aux
-		if err := s.Decode(&aux); err != nil {
-			return err
-		}
-		m.SealingProposal = aux.SealingProposal
-		m.Txs = aux.Txs
-		m.ParentSealHashV0 = aux.ParentSealHashV0
-		m.ParentExtra = aux.ParentExtra
-	} else {
-		var aux prepareRequestV0Aux
-		if err := s.Decode(&aux); err != nil {
-			return err
-		}
-		m.SealingProposal = aux.SealingProposal
-		m.TxHashes = aux.TxHashes
-		m.ParentSealHashV0 = aux.ParentSealHashV0
-		m.ParentExtra = aux.ParentExtra
+	var aux prepareRequestAux
+	if err := s.Decode(&aux); err != nil {
+		return err
 	}
+	m.SealingProposal = aux.SealingProposal
+	m.Txs = aux.Txs
+	m.ParentSealHashV0 = aux.ParentSealHashV0
+	m.ParentExtra = aux.ParentExtra
 	return nil
 }
 
 // EncodeRLP serializes prepareRequest as RLP.
 func (m *prepareRequest) EncodeRLP(w io.Writer) error {
-	if m.extended {
-		return rlp.Encode(w, &prepareRequestV1Aux{
-			SealingProposal:  m.SealingProposal,
-			Txs:              m.Txs,
-			ParentSealHashV0: m.ParentSealHashV0,
-			ParentExtra:      m.ParentExtra,
-		})
-	}
-	return rlp.Encode(w, &prepareRequestV0Aux{
+	return rlp.Encode(w, &prepareRequestAux{
 		SealingProposal:  m.SealingProposal,
-		TxHashes:         m.TxHashes,
+		Txs:              m.Txs,
 		ParentSealHashV0: m.ParentSealHashV0,
 		ParentExtra:      m.ParentExtra,
 	})

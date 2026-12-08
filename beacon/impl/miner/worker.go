@@ -75,9 +75,8 @@ type worker struct {
 	syncing atomic.Bool // The indicator whether the node is still syncing.
 
 	// Mutex to prevent parallel fork request.
-	forkMu              sync.RWMutex
-	pendingPayloadID    *engine.PayloadID
-	pendingTransactions types.Transactions
+	forkMu           sync.RWMutex
+	pendingPayloadID *engine.PayloadID
 
 	// Blob management
 	blobCache *blobCache
@@ -262,7 +261,6 @@ func (w *worker) requestWork(timestamp uint64) {
 	}
 
 	// Cache the new block's transactions for potential future use, e.g. for BFT missing transaction request.
-	w.pendingTransactions = block.Transactions()
 	if payload.BlobsBundle != nil && len(versionedHashes) > 0 {
 		bundle := payload.BlobsBundle
 		if len(bundle.Proofs) == len(bundle.Blobs) {
@@ -274,7 +272,6 @@ func (w *worker) requestWork(timestamp uint64) {
 				cellProofs, err := kzg4844.ComputeCellProofs(&blob)
 				if err != nil {
 					log.Error("Failed to compute cell proofs", "err", err)
-					w.pendingTransactions = nil
 					return
 				}
 				for n := range cellProofs {
@@ -286,7 +283,6 @@ func (w *worker) requestWork(timestamp uint64) {
 				"expectedV0", len(bundle.Blobs),
 				"expectedV1", len(bundle.Blobs)*kzg4844.CellProofsPerBlob,
 				"actual", len(bundle.Proofs))
-			w.pendingTransactions = nil
 			return
 		}
 		w.blobCache.Add(versionedHashes, bundle)
@@ -316,87 +312,14 @@ func (w *worker) commit(block *types.Block, versionedHashes []common.Hash, reque
 
 // getTransaction tries to find a transaction from the pending transaction cache.
 func (w *worker) getTransaction(hash common.Hash) *types.Transaction {
-	// The pending payload is also protected by the fork mutex, here we borrow it.
-	w.forkMu.RLock()
-	defer w.forkMu.RUnlock()
-
-	for _, tx := range w.pendingTransactions {
-		if tx.Hash() == hash {
-			if tx.Type() == types.BlobTxType {
-				// For blob transaction, we need to rebuild the blob sidecar.
-				blobHashes := tx.BlobHashes()
-				blobs := make([]kzg4844.Blob, len(blobHashes))
-				commitments := make([]kzg4844.Commitment, len(blobHashes))
-				proofs := make([]kzg4844.Proof, len(blobHashes)*kzg4844.CellProofsPerBlob)
-				for i, blobHash := range blobHashes {
-					blob, commitment, proof, ok := w.blobCache.Get(blobHash)
-					if !ok {
-						log.Error("Blob is missing in the cache", "txhash", hash, "blobhash", blobHash)
-						return nil
-					}
-					copy(blobs[i][:], blob)
-					copy(commitments[i][:], commitment)
-					for n := 0; n < kzg4844.CellProofsPerBlob; n++ {
-						copy(proofs[i*kzg4844.CellProofsPerBlob+n][:], proof[n])
-					}
-				}
-				return tx.WithBlobTxSidecar(types.NewBlobTxSidecar(types.BlobSidecarVersion1, blobs, commitments, proofs))
-			} else {
-				return tx
-			}
-		}
-	}
+	// TODO: remove this when BEACON protocol is upgraded, for now we return nothing.
 	return nil
 }
 
 // cacheTransactions adds transactions to the pending transaction cache, so mark as
 // seen during this round of consensus.
 func (w *worker) cacheTransactions(txs []*types.Transaction) {
-	w.forkMu.Lock()
-	defer w.forkMu.Unlock()
-	// Build a map from transaction hash to index for O(1) lookups.
-	hashToIndex := make(map[common.Hash]int, len(w.pendingTransactions))
-	for idx, tx := range w.pendingTransactions {
-		hashToIndex[tx.Hash()] = idx
-	}
-	// If the transaction is already in the cache, skip it.
-	for _, tx := range txs {
-		if _, exists := hashToIndex[tx.Hash()]; exists {
-			continue
-		}
-		// Ignore remote transaction if the cache is full.
-		if len(w.pendingTransactions) >= transactionCacheSize {
-			return
-		}
-		// Ignore blob transaction if the sidecar is invalid.
-		if tx.Type() == types.BlobTxType {
-			sidecar := tx.BlobTxSidecar()
-			if sidecar == nil {
-				continue
-			}
-			if tx.BlobTxSidecar().Version < types.BlobSidecarVersion1 {
-				continue
-			}
-			if err := core.ValidateBlobSidecar(sidecar, tx.BlobHashes()); err != nil {
-				continue
-			}
-			w.pendingTransactions = append(w.pendingTransactions, tx.WithoutBlobTxSidecar())
-			hashToIndex[tx.Hash()] = len(w.pendingTransactions) - 1
-			bundle := engine.BlobsBundle{
-				Blobs:       make([]hexutil.Bytes, len(sidecar.Blobs)),
-				Commitments: make([]hexutil.Bytes, len(sidecar.Commitments)),
-				Proofs:      make([]hexutil.Bytes, len(sidecar.Proofs)),
-			}
-			for i := range sidecar.Blobs {
-				bundle.Blobs[i] = append(bundle.Blobs[i], sidecar.Blobs[i][:]...)
-				bundle.Commitments[i] = append(bundle.Commitments[i], sidecar.Commitments[i][:]...)
-			}
-			for i := range sidecar.Proofs {
-				bundle.Proofs[i] = append(bundle.Proofs[i], sidecar.Proofs[i][:]...)
-			}
-			w.blobCache.Add(tx.BlobHashes(), &bundle)
-		}
-	}
+	// TODO: remove this when BEACON protocol is upgraded, for now we return nothing.
 }
 
 // hasBlobs checks if the pending cache has all the blobs for the given hashes.

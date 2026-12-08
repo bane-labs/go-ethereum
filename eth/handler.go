@@ -1015,34 +1015,6 @@ func (st *blockRangeState) currentRange() eth.BlockRangeUpdatePacket {
 	return *st.next.Load()
 }
 
-// RequestCachedTransactions will send GetCachedTransactionsMsg to neighbor peers.
-func (h *handler) RequestCachedTransactions(txHashes []common.Hash) {
-	if len(txHashes) == 0 {
-		return
-	}
-	peers := h.peers.allBeacons()
-	for i := 0; i <= len(txHashes)/maxHashesCount; i++ {
-		start := i * maxHashesCount
-		stop := (i + 1) * maxHashesCount
-		if stop > len(txHashes) {
-			stop = len(txHashes)
-		}
-		if start == stop {
-			break
-		}
-		// Broadcast request to all neighbors.
-		for _, peer := range peers {
-			if peer.Version() < beaconproto.BEACON2 {
-				continue
-			}
-			err := peer.RequestCachedTransactions(txHashes[start:stop])
-			if err != nil {
-				log.Error("Failed to request transactions", "txHashes", txHashes, "peer", peer.ID(), "error", err)
-			}
-		}
-	}
-}
-
 func (h *handler) RequestCachedBlobs(versionedHashed []common.Hash) {
 	if len(versionedHashed) == 0 {
 		return

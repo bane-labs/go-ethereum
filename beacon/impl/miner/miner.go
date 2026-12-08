@@ -61,7 +61,7 @@ type Miner struct {
 }
 
 func New(eth Backend, downloader Downloader, rpc *rpc.Client, coinbase common.Address,
-	shouldPreserve ShouldPreserveFn, txFilter TransactionFilterFn, blobFilter BlobFilterFn) *Miner {
+	shouldPreserve ShouldPreserveFn, blobFilter BlobFilterFn) *Miner {
 	miner := &Miner{
 		backend:    eth,
 		downloader: downloader,
@@ -69,7 +69,6 @@ func New(eth Backend, downloader Downloader, rpc *rpc.Client, coinbase common.Ad
 		startCh:    make(chan struct{}),
 		stopCh:     make(chan struct{}),
 		worker:     newWorker(eth, rpc, coinbase, shouldPreserve),
-		txFilter:   txFilter,
 		blobFilter: blobFilter,
 	}
 	miner.wg.Add(1)

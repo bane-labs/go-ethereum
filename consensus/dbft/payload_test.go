@@ -40,7 +40,7 @@ func TestPayloadSerializable(t *testing.T) {
 			ExcessBlobGas:    nil,
 			ParentBeaconRoot: nil,
 		},
-		TxHashes:         []common.Hash{},
+		Txs:              []*types.Transaction{},
 		ParentSealHashV0: common.Hash{1, 2, 3},
 		ParentExtra:      []byte{1, 2, 3},
 	}
@@ -86,6 +86,5 @@ func TestPayloadSerializable(t *testing.T) {
 	require.NoError(t, actualP.decodeData())
 
 	actualP.message.getBlockExtraVersion = nil
-	actualP.message.isNeoXPrepareRequestExtensionEnabled = nil
 	require.Equal(t, expected, actualP)
 }

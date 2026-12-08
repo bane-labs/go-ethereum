@@ -35,10 +35,10 @@ type Beacon struct {
 // New creates a mock beacon client with basic mining functionality. It supports customized
 // fork choice rules and transaction filtering for messages from P2P beacon protocol.
 func New(eth miner.Backend, downloader miner.Downloader, rpc *rpc.Client, coinbase common.Address,
-	shouldPreserve miner.ShouldPreserveFn, txFilter miner.TransactionFilterFn, blobFilter miner.BlobFilterFn) *Beacon {
+	shouldPreserve miner.ShouldPreserveFn, blobFilter miner.BlobFilterFn) *Beacon {
 	b := &Beacon{
 		chain:   eth.BlockChain(),
-		miner:   miner.New(eth, downloader, rpc, coinbase, shouldPreserve, txFilter, blobFilter),
+		miner:   miner.New(eth, downloader, rpc, coinbase, shouldPreserve, blobFilter),
 		blockCh: make(chan *types.Block),
 	}
 
