@@ -19,9 +19,6 @@ import (
 // ShouldPreserveFn is the type of function to determine whether a block should be preserved in reorg.
 type ShouldPreserveFn func(header *types.Header) bool
 
-// TransactionFilterFn is the type of function to filter transactions before they are sent to subscribers.
-type TransactionFilterFn func(txs []*types.Transaction) []*types.Transaction
-
 // BlobFilterFn is the type of function to filter blob hashes before they are sent to subscribers.
 type BlobFilterFn func(blobs []common.Hash) []common.Hash
 
@@ -50,18 +47,16 @@ type Miner struct {
 
 	worker      *worker
 	syncingFeed event.Feed              // Event feed for syncing status changes, a CL notifier as proxy
-	txFeed      event.Feed              // Event feed for new transactions delivered through CL
 	blobFeed    event.Feed              // Event feed for new blob data delivered through CL
 	scope       event.SubscriptionScope // Subscription scope for miner events
 
-	txFilter   TransactionFilterFn // Optional filter for transactions subscription
-	blobFilter BlobFilterFn        // Optional filter for blob subscription
+	blobFilter BlobFilterFn // Optional filter for blob subscription
 
 	wg sync.WaitGroup
 }
 
 func New(eth Backend, downloader Downloader, rpc *rpc.Client, coinbase common.Address,
-	shouldPreserve ShouldPreserveFn, txFilter TransactionFilterFn, blobFilter BlobFilterFn) *Miner {
+	shouldPreserve ShouldPreserveFn, blobFilter BlobFilterFn) *Miner {
 	miner := &Miner{
 		backend:    eth,
 		downloader: downloader,
@@ -69,7 +64,6 @@ func New(eth Backend, downloader Downloader, rpc *rpc.Client, coinbase common.Ad
 		startCh:    make(chan struct{}),
 		stopCh:     make(chan struct{}),
 		worker:     newWorker(eth, rpc, coinbase, shouldPreserve),
-		txFilter:   txFilter,
 		blobFilter: blobFilter,
 	}
 	miner.wg.Add(1)
@@ -91,26 +85,6 @@ func (miner *Miner) RequestNewPayload() error {
 	}
 	miner.worker.startCh <- struct{}{}
 	return nil
-}
-
-// GetTransaction tries to find a transaction from the latest payload that the
-// miner has seen.
-func (miner *Miner) GetTransaction(hash common.Hash) *types.Transaction {
-	return miner.worker.getTransaction(hash)
-}
-
-// NotifyTransactions notifies the miner about transactions seen in the beacon protocol.
-func (miner *Miner) NotifyTransactions(txs []*types.Transaction) {
-	if miner.txFilter != nil {
-		txs = miner.txFilter(txs)
-	}
-	if len(txs) == 0 {
-		return
-	}
-	for _, tx := range txs {
-		miner.txFeed.Send(tx)
-	}
-	miner.worker.cacheTransactions(txs)
 }
 
 // HasBlobs checks if the miner has all the blobs for the given hashes.
@@ -243,11 +217,6 @@ func (miner *Miner) Mining() bool {
 // SubscribeSyncingEvents subscribes to syncing status changes, should only be used in CL.
 func (miner *Miner) SubscribeSyncingEvents(ch chan<- bool) event.Subscription {
 	return miner.scope.Track(miner.syncingFeed.Subscribe(ch))
-}
-
-// SubscribeTransactionEvents subscribes to transaction events from the miner, should only be used in CL.
-func (miner *Miner) SubscribeTransactionEvents(ch chan<- *types.Transaction) event.Subscription {
-	return miner.scope.Track(miner.txFeed.Subscribe(ch))
 }
 
 // SubscribeBlobEvents subscribes to blob events from the miner, should only be used in CL.

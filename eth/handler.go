@@ -123,8 +123,6 @@ type Beacon interface {
 	)
 	NotifyBlockAnnon(peer string, hash common.Hash, number uint64, time time.Time)
 	EnqueueBlock(peer string, block *types.Block)
-	GetTransaction(hash common.Hash) *types.Transaction
-	NotifyTransactions(txs []*types.Transaction)
 	GetBlob(hash common.Hash) (hexutil.Bytes, hexutil.Bytes, []hexutil.Bytes)
 	RequestBlobs(hashes []common.Hash) []common.Hash
 	NotifyBlobs(blobs *engine.BlobsBundle)
@@ -408,13 +406,11 @@ func (h *handler) runBeaconPeer(peer *beaconproto.Peer, handler beaconproto.Hand
 
 	// Send a notification to the beacon synchronizer, to enable a sync
 	// without waiting for the first head announcement
-	if peer.Version() >= beaconproto.BEACON2 {
-		head, td, number := peer.Head()
-		localHead := h.chain.CurrentHeader()
-		if td.Cmp(h.chain.GetTd(localHead.Hash(), localHead.Number.Uint64())) > 0 {
-			// Mock a block announcement if necessary.
-			h.beacon.NotifyBlockAnnon(peer.ID(), head, number, time.Now())
-		}
+	head, td, number := peer.Head()
+	localHead := h.chain.CurrentHeader()
+	if td.Cmp(h.chain.GetTd(localHead.Hash(), localHead.Number.Uint64())) > 0 {
+		// Mock a block announcement if necessary.
+		h.beacon.NotifyBlockAnnon(peer.ID(), head, number, time.Now())
 	}
 
 	return handler(peer)
@@ -1015,34 +1011,6 @@ func (st *blockRangeState) currentRange() eth.BlockRangeUpdatePacket {
 	return *st.next.Load()
 }
 
-// RequestCachedTransactions will send GetCachedTransactionsMsg to neighbor peers.
-func (h *handler) RequestCachedTransactions(txHashes []common.Hash) {
-	if len(txHashes) == 0 {
-		return
-	}
-	peers := h.peers.allBeacons()
-	for i := 0; i <= len(txHashes)/maxHashesCount; i++ {
-		start := i * maxHashesCount
-		stop := (i + 1) * maxHashesCount
-		if stop > len(txHashes) {
-			stop = len(txHashes)
-		}
-		if start == stop {
-			break
-		}
-		// Broadcast request to all neighbors.
-		for _, peer := range peers {
-			if peer.Version() < beaconproto.BEACON2 {
-				continue
-			}
-			err := peer.RequestCachedTransactions(txHashes[start:stop])
-			if err != nil {
-				log.Error("Failed to request transactions", "txHashes", txHashes, "peer", peer.ID(), "error", err)
-			}
-		}
-	}
-}
-
 func (h *handler) RequestCachedBlobs(versionedHashed []common.Hash) {
 	if len(versionedHashed) == 0 {
 		return
@@ -1065,7 +1033,7 @@ func (h *handler) RequestCachedBlobs(versionedHashed []common.Hash) {
 			if peer.Version() < beaconproto.BEACON3 {
 				continue
 			}
-			err := peer.RequestCachedBlobs(hash[start:stop])
+			err := peer.RequestPendingBlobs(hash[start:stop])
 			if err != nil {
 				log.Error("Failed to request blobs", "hash", hash, "peer", peer.ID(), "error", err)
 			}

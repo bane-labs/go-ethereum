@@ -84,30 +84,30 @@ type Decoder interface {
 	Time() time.Time
 }
 
-var beacon2 = map[uint64]msgHandler{
-	NewBlockHashesMsg:        handleNewBlockhashes,
-	NewBlockMsg:              handleNewBlock,
-	NewBlobsRootMsg:          handleNewBlobsRoot,
-	GetBlobsMsg:              handleGetBlobs,
-	BlobsMsg:                 handleBlobs,
-	GetBatchBlobsMsg:         handleGetBatchBlobs,
-	BatchBlobsMsg:            handleBatchBlobs,
-	GetCachedTransactionsMsg: handleGetCachedTransactions,
-	CachedTransactionsMsg:    handleCachedTransactions,
+var beacon3 = map[uint64]msgHandler{
+	NewBlockHashesMsg:         handleNewBlockhashes,
+	NewBlockMsg:               handleNewBlock,
+	NewBlobsRootMsg:           handleNewBlobsRoot,
+	GetBlobsMsg:               handleGetBlobs,
+	BlobsMsg:                  handleBlobs,
+	GetBatchBlobsMsg:          handleGetBatchBlobs,
+	BatchBlobsMsg:             handleBatchBlobs,
+	GetPendingTransactionsMsg: handleGetPendingTransactions,
+	PendingTransactionsMsg:    handlePendingTransactions,
+	GetPendingBlobsMsg:        handleGetPendingBlobs,
+	PendingBlobsMsg:           handlePendingBlobs,
 }
 
-var beacon3 = map[uint64]msgHandler{
-	NewBlockHashesMsg:        handleNewBlockhashes,
-	NewBlockMsg:              handleNewBlock,
-	NewBlobsRootMsg:          handleNewBlobsRoot,
-	GetBlobsMsg:              handleGetBlobs,
-	BlobsMsg:                 handleBlobs,
-	GetBatchBlobsMsg:         handleGetBatchBlobs,
-	BatchBlobsMsg:            handleBatchBlobs,
-	GetCachedTransactionsMsg: handleGetCachedTransactions,
-	CachedTransactionsMsg:    handleCachedTransactions,
-	GetCachedBlobsMsg:        handleGetCachedBlobs,
-	CachedBlobsMsg:           handleCachedBlobs,
+var beacon4 = map[uint64]msgHandler{
+	NewBlockHashesMsg:  handleNewBlockhashes,
+	NewBlockMsg:        handleNewBlock,
+	NewBlobsRootMsg:    handleNewBlobsRoot,
+	GetBlobsMsg:        handleGetBlobs,
+	BlobsMsg:           handleBlobs,
+	GetBatchBlobsMsg:   handleGetBatchBlobs,
+	BatchBlobsMsg:      handleBatchBlobs,
+	GetPendingBlobsMsg: handleGetPendingBlobs,
+	PendingBlobsMsg:    handlePendingBlobs,
 }
 
 // handleMessage is invoked whenever an inbound message is received from a
@@ -125,10 +125,10 @@ func handleMessage(backend Backend, peer *Peer) error {
 	defer msg.Discard()
 
 	var handlers map[uint64]msgHandler
-	if peer.version == BEACON2 {
-		handlers = beacon2
-	} else if peer.version == BEACON3 {
+	if peer.version == BEACON3 {
 		handlers = beacon3
+	} else if peer.version == BEACON4 {
+		handlers = beacon4
 	} else {
 		return fmt.Errorf("unknown beacon protocol version: %v", peer.version)
 	}

@@ -79,10 +79,8 @@ var (
 )
 
 const (
-	// txSubCap is the capacity of channel that receives transaction notifications from mempool
-	// (for pre-NeoXPrepareRequestExtension fork) or the channel that receives incoming blob
-	// commitment notifications from the blob pool (for post-NeoXPrepareRequestExtension fork).
-	txSubCap = 100
+	// blobSubCap is the capacity of channels receiving blob notifications.
+	blobSubCap = 100
 	// msgsChCap is a capacity of channel that accepts consensus messages from
 	// dBFT protocol.
 	msgsChCap = 100
@@ -183,18 +181,7 @@ type DBFT struct {
 	// about a new consensus payload to be sent.
 	broadcast func(m *dbftproto.Message) error
 
-	// requestTxs is a callback which is called prior to PrepareRequestExtension
-	// fork to request the missing transactions from neighbor nodes. Requested
-	// transactions hashes are stored in txCbList and checked against the
-	// incoming transactions. If a subsequent incoming transaction was requested,
-	// then it'll be sent to the buffered txEvents channel.
-	requestTxs func(hashed []common.Hash)
-	txCbList   atomic.Value
-	txSub      event.Subscription
-	txEvents   chan *types.Transaction
-
-	// requestBlobs is a callback which is called after PrepareRequestExtension
-	// fork to request the missing blob sidecar parts from neighbor nodes.
+	// requestBlobs is a callback which requests the missing blob sidecar parts from neighbor nodes.
 	// Incoming sidecar parts are checked against prepareRequest-level map of
 	// missing sidecar part hashes. If a subsequent incoming sidecar part was
 	// found, then it'll be sent to the buffered blobEvents channel.
@@ -293,11 +280,10 @@ type DBFT struct {
 // config represents Engine configuration.
 type config struct {
 	*params.DBFTConfig
-	dkgEnablingHeight                     int64
-	antiMEVEnablingHeight                 int64
-	prepareRequestExtensionEnablingHeight int64
-	enforceECDSASignatures                bool
-	logLevel                              *zap.AtomicLevel
+	dkgEnablingHeight      int64
+	antiMEVEnablingHeight  int64
+	enforceECDSASignatures bool
+	logLevel               *zap.AtomicLevel
 }
 
 // zkFiles represents ZK-DKG configuration about R1CS and PK files.
@@ -315,10 +301,9 @@ type zkFiles struct {
 // signers set to the ones provided by the user.
 func New(chainCfg *params.ChainConfig, _ ethdb.Database) (*DBFT, error) {
 	cfg := &config{
-		DBFTConfig:                            chainCfg.DBFT,
-		dkgEnablingHeight:                     -1,
-		antiMEVEnablingHeight:                 -1,
-		prepareRequestExtensionEnablingHeight: -1,
+		DBFTConfig:            chainCfg.DBFT,
+		dkgEnablingHeight:     -1,
+		antiMEVEnablingHeight: -1,
 	}
 	if cfg.SecondsPerBlock == 0 {
 		return nil, errors.New("zero-period dBFT chain is not supported")
@@ -340,17 +325,12 @@ func New(chainCfg *params.ChainConfig, _ ethdb.Database) (*DBFT, error) {
 	if chainCfg.NeoXAMEVBlock != nil {
 		cfg.antiMEVEnablingHeight = chainCfg.NeoXAMEVBlock.Int64()
 	}
-	if chainCfg.NeoXPrepareRequestExtensionBlock != nil {
-		cfg.prepareRequestExtensionEnablingHeight = chainCfg.NeoXPrepareRequestExtensionBlock.Int64()
-	}
-
 	c := &DBFT{
 		config:       cfg,
 		signerConfig: types.LatestSigner(chainCfg),
 
 		messages:        make(chan Payload, msgsChCap),
-		txEvents:        make(chan *types.Transaction, txSubCap),
-		blobEvents:      make(chan []common.Hash, txSubCap),
+		blobEvents:      make(chan []common.Hash, blobSubCap),
 		chainHeadEvents: make(chan core.ChainHeadEvent, 2),
 		syncingEvents:   make(chan bool, 2),
 
@@ -653,13 +633,6 @@ func (c *DBFT) newBlockFromContextCb(ctx *dbft.Context[common.Hash, *types.Trans
 	}
 }
 
-// isPrepareRequestExtensionEnabled denotes whether extended format of PrepareRequest
-// should be used at the current dBFT context height. This method must only be called
-// by dBFT event loop since it performs access to the dBFT context.
-func (c *DBFT) isPrepareRequestExtensionEnabled() bool {
-	return c.config.prepareRequestExtensionEnablingHeight >= 0 && int64(c.dbft.Context.BlockIndex) >= c.config.prepareRequestExtensionEnablingHeight
-}
-
 // getVerifiedCb is a dbft library setting callback.
 func (c *DBFT) getVerifiedCb() []*types.Transaction {
 	// Check the sealing proposal, because c.sealingTransactions may be nil
@@ -673,50 +646,25 @@ func (c *DBFT) getVerifiedCb() []*types.Transaction {
 
 // requestTxCb is a dbft library setting callback.
 func (c *DBFT) requestTxCb(misses iter.Seq[common.Hash]) {
-	if c.isPrepareRequestExtensionEnabled() {
-		// Retrieve versionedHashes of missing blobs based on PrepareRequest data.
-		ctx := c.dbft.Context
-		req := ctx.PreparationPayloads[ctx.PrimaryIndex].GetPrepareRequest().(*prepareRequest)
-		missing := make([]common.Hash, 0, len(req.missingBlobs))
-		for h := range misses {
-			missing = append(missing, req.Txs[req.missingTxs[h]].BlobHashes()...)
-		}
-		c.blobCbList.Store(missing)
-		c.requestBlobs(missing)
-	} else {
-		sorted := make([]common.Hash, 0, len(c.dbft.MissingTransactions)) // tiny hack to avoid reallocation.
-		for h := range misses {
-			sorted = append(sorted, h)
-		}
-		slices.SortFunc(sorted, common.Hash.Cmp)
-		c.txCbList.Store(sorted)
-		c.requestTxs(sorted)
+	// Retrieve versionedHashes of missing blobs based on PrepareRequest data.
+	ctx := c.dbft.Context
+	req := ctx.PreparationPayloads[ctx.PrimaryIndex].GetPrepareRequest().(*prepareRequest)
+	missing := make([]common.Hash, 0, len(req.missingBlobs))
+	for h := range misses {
+		missing = append(missing, req.Txs[req.missingTxs[h]].BlobHashes()...)
 	}
+	c.blobCbList.Store(missing)
+	c.requestBlobs(missing)
 }
 
 // stopTxFlowCb is a dbft library setting callback.
 func (c *DBFT) stopTxFlowCb() {
-	c.txCbList.Store([]common.Hash{})
 	c.blobCbList.Store([]common.Hash{})
 }
 
 // newPrepareRequestCb is a dbft library setting callback.
 func (c *DBFT) newPrepareRequestCb(ts uint64, nonce uint64, txs []*types.Transaction) dbft.PrepareRequest[common.Hash, *types.Transaction] {
-	if c.isPrepareRequestExtensionEnabled() {
-		return c.newPrepareRequestAux(ts, nonce, nil, txs)
-	}
-	txHashes := make([]common.Hash, len(txs))
-	for i := range txs {
-		txHashes[i] = txs[i].Hash()
-	}
-	return c.newPrepareRequestAux(ts, nonce, txHashes, nil)
-}
-
-// newPrepareRequestAux is a generic implementation of newPrepareRequestCb capable of creating
-// both legacy and extended formats of prepareRequest.
-func (c *DBFT) newPrepareRequestAux(ts uint64, nonce uint64, txHashes []common.Hash, txs []*types.Transaction) dbft.PrepareRequest[common.Hash, *types.Transaction] {
 	var req = new(prepareRequest)
-	req.extended = txs != nil
 	if c.sealingProposal == nil {
 		panic("bug: sealing proposal is not initialized")
 	}
@@ -780,11 +728,7 @@ func (c *DBFT) newPrepareRequestAux(ts uint64, nonce uint64, txHashes []common.H
 		req.ParentSealHashV0.SetBytes(c.lastBlockSealHash)
 	}
 	req.ParentExtra = c.lastBlockExtra
-	if req.extended {
-		req.Txs = txs
-	} else {
-		req.TxHashes = txHashes
-	}
+	req.Txs = txs
 
 	return req
 }
@@ -824,8 +768,7 @@ func (c *DBFT) newRecoveryRequestCb(ts uint64) dbft.RecoveryRequest {
 func (c *DBFT) newRecoveryMessageCb() dbft.RecoveryMessage[common.Hash, *types.Transaction] {
 	h := big.NewInt(int64(c.dbft.Context.BlockIndex))
 	r := &recoveryMessage{
-		version:                              c.getBlockExtraVersion(h),
-		isNeoXPrepareRequestExtensionEnabled: c.chain.Config().IsNeoXPrepareRequestExtension,
+		version: c.getBlockExtraVersion(h),
 	}
 	return r
 }
@@ -976,32 +919,20 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 func (c *DBFT) processMissingTransactions(req *prepareRequest) {
 	missingBlobs := make(map[common.Hash]struct{})
 	missingTxs := make(map[common.Hash]int)
-	if c.isPrepareRequestExtensionEnabled() {
-		for i, tx := range req.Txs {
-			if tx.Type() != types.BlobTxType {
-				continue
-			}
-
-			// Blob transactions require separate blob verification, hence send
-			// it to dBFT iff blob is available and verified. Treat missing/empty
-			// blob transactions as missing until the node is able to fetch and
-			// verify the blob.
-			if !c.pendingCache.HasBlobs(tx.BlobHashes()) {
-				for _, h := range tx.BlobHashes() {
-					missingBlobs[h] = struct{}{}
-				}
-				missingTxs[tx.Hash()] = i
-			}
+	for i, tx := range req.Txs {
+		if tx.Type() != types.BlobTxType {
+			continue
 		}
-	} else {
-		req.Txs = make([]*types.Transaction, len(req.TxHashes))
-		for i, hash := range req.TxHashes {
-			verified := c.pendingCache.GetTransaction(hash)
-			if verified != nil {
-				req.Txs[i] = verified.WithoutBlobTxSidecar()
-			} else {
-				missingTxs[hash] = i
+
+		// Blob transactions require separate blob verification, hence send
+		// it to dBFT iff blob is available and verified. Treat missing/empty
+		// blob transactions as missing until the node is able to fetch and
+		// verify the blob.
+		if !c.pendingCache.HasBlobs(tx.BlobHashes()) {
+			for _, h := range tx.BlobHashes() {
+				missingBlobs[h] = struct{}{}
 			}
+			missingTxs[tx.Hash()] = i
 		}
 	}
 	req.missingBlobs = missingBlobs
@@ -1617,11 +1548,6 @@ func (c *DBFT) WithBroadcast(f func(m *dbftproto.Message) error) {
 	c.broadcast = f
 }
 
-// WithRequestTxs sets callback to request the missing transactions from neighbor nodese.
-func (c *DBFT) WithRequestTxs(f func(hashed []common.Hash)) {
-	c.requestTxs = f
-}
-
 // WithRequestBlobs sets callback to request the missing blob tx commitments from neighbor nodes.
 func (c *DBFT) WithRequestBlobs(f func(hashed []common.Hash)) {
 	c.requestBlobs = f
@@ -1633,8 +1559,6 @@ func (c *DBFT) WithBeacon(beacon Beacon, syncing SyncingFn) {
 	c.scope.Track(c.blockFeed.Subscribe(beacon.BlockBroadcaster()))
 	// The callback to request a new block proposal for view change.
 	c.refreshProposal = beacon.RefreshPendingPayload
-	// The channel to receive transactions from CL.
-	c.txSub = beacon.SubscribeTransactionEvents(c.txEvents)
 	// The channel to receive verified blob parts from CL.
 	c.blobSub = beacon.SubscribeBlobEvents(c.blobEvents)
 	// The direct checker of miner working state.
@@ -2408,8 +2332,6 @@ events:
 			}
 			log.Debug("received message", fields...)
 			c.dbft.OnReceive(&msg)
-		case tx := <-c.txEvents:
-			c.dbft.OnTransaction(tx.WithoutBlobTxSidecar())
 		case blobHashes := <-c.blobEvents:
 			ctx := c.dbft.Context
 			pReq := ctx.PreparationPayloads[ctx.PrimaryIndex]
@@ -2503,7 +2425,6 @@ events:
 		}
 	}
 	c.chainHeadSub.Unsubscribe()
-	c.txSub.Unsubscribe()
 	c.blobSub.Unsubscribe()
 	c.syncingSub.Unsubscribe()
 	c.eventLoopRunning.Store(false)
@@ -2521,7 +2442,7 @@ func (c *DBFT) OnPayload(cp *dbftproto.Message) error {
 		return nil
 	}
 
-	p := payloadFromMessage(cp, c.getBlockExtraVersion, c.chain.Config().IsNeoXPrepareRequestExtension)
+	p := payloadFromMessage(cp, c.getBlockExtraVersion)
 	// decode payload data into message
 	if err := p.decodeData(); err != nil {
 		log.Info("can't decode payload data", "hash", cp.Hash(), "error", err)
@@ -2550,25 +2471,6 @@ func (c *DBFT) getBlockExtraVersion(height *big.Int) dbftutil.ExtraVersion {
 	return dbftutil.ExtraV0
 }
 
-// FilterMissingTransaction is a dBFT helper to filter transactions that are known as missing.
-func (c *DBFT) FilterMissingTransaction(txs []*types.Transaction) []*types.Transaction {
-	if c.dbft == nil || !c.dbftStarted.Load() {
-		return nil
-	}
-
-	known := make([]*types.Transaction, 0, len(txs))
-	cbList := c.txCbList.Load()
-	if cbList != nil {
-		for _, tx := range txs {
-			_, found := slices.BinarySearchFunc(cbList.([]common.Hash), tx.Hash(), common.Hash.Cmp)
-			if found {
-				known = append(known, tx)
-			}
-		}
-	}
-	return known
-}
-
 // FilterMissingBlob is a dBFT helper to filter blob hashes that are known as missing.
 func (c *DBFT) FilterMissingBlob(blobHashes []common.Hash) []common.Hash {
 	if c.dbft == nil || !c.dbftStarted.Load() {
@@ -2587,12 +2489,11 @@ func (c *DBFT) FilterMissingBlob(blobHashes []common.Hash) []common.Hash {
 	return known
 }
 
-func payloadFromMessage(ep *dbftproto.Message, getBlockExtraVersion func(*big.Int) dbftutil.ExtraVersion, isNeoXPrepareRequestExtensionEnabled func(height *big.Int) bool) *Payload {
+func payloadFromMessage(ep *dbftproto.Message, getBlockExtraVersion func(*big.Int) dbftutil.ExtraVersion) *Payload {
 	return &Payload{
 		Message: *ep,
 		message: message{
-			getBlockExtraVersion:                 getBlockExtraVersion,
-			isNeoXPrepareRequestExtensionEnabled: isNeoXPrepareRequestExtensionEnabled,
+			getBlockExtraVersion: getBlockExtraVersion,
 		},
 	}
 }

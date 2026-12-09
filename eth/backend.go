@@ -456,7 +456,6 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 
 		bft.WithEthAPIBackend(eth.APIBackend)
 		bft.WithBroadcast(eth.dbftSrv.BroadcastMessage)
-		bft.WithRequestTxs(eth.handler.RequestCachedTransactions)
 		bft.WithRequestBlobs(eth.handler.RequestCachedBlobs)
 		err := bft.WithLogLevel(config.DBFTLogLevel)
 		if err != nil {
@@ -476,14 +475,12 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	stack.RegisterLifecycle(eth)
 
 	// Set up local beacon client
-	var txCacheFilter beaconMiner.TransactionFilterFn
 	var blobCacheFilter beaconMiner.BlobFilterFn
 	if bft != nil {
-		txCacheFilter = bft.FilterMissingTransaction
 		blobCacheFilter = bft.FilterMissingBlob
 	}
 	eth.internalRPC = stack.Attach()
-	eth.beacon = beaconImpl.New(eth, eth.Downloader(), eth.internalRPC, eth.feeRecipient, eth.shouldPreserve, txCacheFilter, blobCacheFilter)
+	eth.beacon = beaconImpl.New(eth, eth.Downloader(), eth.internalRPC, eth.feeRecipient, eth.shouldPreserve, blobCacheFilter)
 	eth.handler.connectBeacon(eth.beacon, bft != nil)
 	// Since we have a beacon client, we use it to fetch blobs and forget about the blob pool.
 	eth.filesystem.SetGetBlobFn(func(hash common.Hash) (kzg4844.Blob, kzg4844.Commitment, []kzg4844.Proof, error) {

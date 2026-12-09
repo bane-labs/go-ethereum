@@ -41,7 +41,7 @@ func TestRecoverMessage_RLP(t *testing.T) {
 			ExcessBlobGas:    nil,
 			ParentBeaconRoot: nil,
 		},
-		TxHashes:         []common.Hash{common.Hash{}},
+		Txs:              []*types.Transaction{},
 		ParentSealHashV0: common.Hash{1, 2, 3},
 		ParentExtra:      []byte{1, 2, 3},
 	}
@@ -71,12 +71,8 @@ func TestRecoverMessage_RLP(t *testing.T) {
 	bytes, err := rlp.EncodeToBytes(rm)
 	require.NoError(t, err)
 
-	decoded := &recoveryMessage{
-		isNeoXPrepareRequestExtensionEnabled: func(*big.Int) bool { return false },
-	}
+	decoded := &recoveryMessage{}
 	err = rlp.DecodeBytes(bytes, decoded)
 	require.NoError(t, err)
-	decoded.isNeoXPrepareRequestExtensionEnabled = nil
-	decoded.PrepareRequest.isNeoXPrepareRequestExtensionEnabled = nil
 	require.Equal(t, rm, decoded)
 }

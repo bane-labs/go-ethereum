@@ -14,8 +14,8 @@ import (
 
 // Constants to match up protocol versions and messages
 const (
-	BEACON2 = 2
 	BEACON3 = 3
+	BEACON4 = 4
 )
 
 // ProtocolName is the official short name of the `beacon` protocol used during
@@ -24,28 +24,28 @@ const ProtocolName = "beacon"
 
 // ProtocolVersions are the supported versions of the `beacon` protocol (first
 // is primary).
-var ProtocolVersions = []uint{BEACON2, BEACON3}
+var ProtocolVersions = []uint{BEACON3, BEACON4}
 
 // protocolLengths are the number of implemented message corresponding to
 // different protocol versions.
-var protocolLengths = map[uint]uint64{BEACON2: 10, BEACON3: 12}
+var protocolLengths = map[uint]uint64{BEACON3: 12, BEACON4: 12}
 
 // maxMessageSize is the maximum cap on the size of a protocol message.
 const maxMessageSize = 10 * 1024 * 1024
 
 const (
-	StatusMsg                = 0x00 // Status message
-	NewBlockHashesMsg        = 0x01 // New block hashes message
-	NewBlockMsg              = 0x02 // New block message
-	NewBlobsRootMsg          = 0x03 // New blobs root message
-	GetBlobsMsg              = 0x04 // Get blobs message
-	BlobsMsg                 = 0x05 // Blobs message
-	GetBatchBlobsMsg         = 0x06 // Get batch blobs message
-	BatchBlobsMsg            = 0x07 // Batch blobs message
-	GetCachedTransactionsMsg = 0x08 // Get cached transactions message
-	CachedTransactionsMsg    = 0x09 // Cached transactions message
-	GetCachedBlobsMsg        = 0x0A // Get cached blobs message
-	CachedBlobsMsg           = 0x0B // Cached blobs message
+	StatusMsg                 = 0x00 // Status message
+	NewBlockHashesMsg         = 0x01 // New block hashes message
+	NewBlockMsg               = 0x02 // New block message
+	NewBlobsRootMsg           = 0x03 // New blobs root message
+	GetBlobsMsg               = 0x04 // Get blobs message
+	BlobsMsg                  = 0x05 // Blobs message
+	GetBatchBlobsMsg          = 0x06 // Get batch blobs message
+	BatchBlobsMsg             = 0x07 // Batch blobs message
+	GetPendingTransactionsMsg = 0x08 // Get pending transactions message
+	PendingTransactionsMsg    = 0x09 // Pending transactions message
+	GetPendingBlobsMsg        = 0x0A // Get pending blobs message
+	PendingBlobsMsg           = 0x0B // Pending blobs message
 )
 
 var (
@@ -97,14 +97,8 @@ func (p *NewBlockHashesPacket) Unpack() ([]common.Hash, []uint64) {
 	return hashes, numbers
 }
 
-// NewBlockPacket1 is the network packet for the block propagation message.
-type NewBlockPacket1 struct {
-	Block *types.Block
-	TD    *big.Int
-}
-
-// NewBlockPacket3 is the network packet for the block propagation message.
-type NewBlockPacket3 struct {
+// NewBlockPacket is the network packet for the block propagation message.
+type NewBlockPacket struct {
 	Block      *types.Block
 	TD         *big.Int
 	AccessList *bal.BlockAccessList // The accessList in the types.Block will not be encoded, so here we have added it separately.
@@ -165,56 +159,56 @@ type BatchBlobsRLPPacket struct {
 	BatchBlobsRLPResponse
 }
 
-// GetCachedTransactionsRequest represents a cached transaction query.
-type GetCachedTransactionsRequest []common.Hash
+// GetPendingTransactionsRequest represents a pending transaction query.
+type GetPendingTransactionsRequest []common.Hash
 
-// GetCachedTransactionsPacket represents a cached transaction query with request ID wrapping.
-type GetCachedTransactionsPacket struct {
+// GetPendingTransactionsPacket represents a pending transaction query with request ID wrapping.
+type GetPendingTransactionsPacket struct {
 	RequestId uint64
-	GetCachedTransactionsRequest
+	GetPendingTransactionsRequest
 }
 
-// CachedTransactionsResponse is the network packet for cached transaction distribution.
-type CachedTransactionsResponse []*types.Transaction
+// PendingTransactionsResponse is the network packet for pending transaction distribution.
+type PendingTransactionsResponse []*types.Transaction
 
-// CachedTransactionsPacket is the network packet for cached transaction distribution
+// PendingTransactionsPacket is the network packet for pending transaction distribution
 // with request ID wrapping.
-type CachedTransactionsPacket struct {
+type PendingTransactionsPacket struct {
 	RequestId uint64
-	CachedTransactionsResponse
+	PendingTransactionsResponse
 }
 
-// CachedTransactionsRLPResponse is the network packet for cached transaction distribution, used
+// PendingTransactionsRLPResponse is the network packet for pending transaction distribution, used
 // in the cases we already have them in rlp-encoded form
-type CachedTransactionsRLPResponse []rlp.RawValue
+type PendingTransactionsRLPResponse []rlp.RawValue
 
-// CachedTransactionsRLPPacket is CachedTransactionsRLPResponse with request ID wrapping.
-type CachedTransactionsRLPPacket struct {
+// PendingTransactionsRLPPacket is PendingTransactionsRLPResponse with request ID wrapping.
+type PendingTransactionsRLPPacket struct {
 	RequestId uint64
-	CachedTransactionsRLPResponse
+	PendingTransactionsRLPResponse
 }
 
-// GetCachedBlobsRequest represents a cached blob query.
-type GetCachedBlobsRequest []common.Hash
+// GetPendingBlobsRequest represents a pending blob query.
+type GetPendingBlobsRequest []common.Hash
 
-// GetCachedBlobsPacket represents a cached blob query with request ID wrapping.
-type GetCachedBlobsPacket struct {
+// GetPendingBlobsPacket represents a pending blob query with request ID wrapping.
+type GetPendingBlobsPacket struct {
 	RequestId uint64
-	GetCachedBlobsRequest
+	GetPendingBlobsRequest
 }
 
-// CachedBlobsResponse is the network packet for cached blob distribution.
-type CachedBlobsResponse struct {
+// PendingBlobsResponse is the network packet for pending blob distribution.
+type PendingBlobsResponse struct {
 	Commitments []hexutil.Bytes
 	Blobs       []hexutil.Bytes
 	Proofs      []hexutil.Bytes
 }
 
-// CachedBlobsPacket is the network packet for cached blob distribution
+// PendingBlobsPacket is the network packet for pending blob distribution
 // with request ID wrapping.
-type CachedBlobsPacket struct {
+type PendingBlobsPacket struct {
 	RequestId uint64
-	CachedBlobsResponse
+	PendingBlobsResponse
 }
 
 func (*StatusPacket) Name() string { return "Status" }
@@ -223,11 +217,8 @@ func (*StatusPacket) Kind() byte   { return StatusMsg }
 func (*NewBlockHashesPacket) Name() string { return "NewBlockHashes" }
 func (*NewBlockHashesPacket) Kind() byte   { return NewBlockHashesMsg }
 
-func (*NewBlockPacket1) Name() string { return "NewBlock" }
-func (*NewBlockPacket1) Kind() byte   { return NewBlockMsg }
-
-func (*NewBlockPacket3) Name() string { return "NewBlock" }
-func (*NewBlockPacket3) Kind() byte   { return NewBlockMsg }
+func (*NewBlockPacket) Name() string { return "NewBlock" }
+func (*NewBlockPacket) Kind() byte   { return NewBlockMsg }
 
 func (*NewBlobsRootPacket) Name() string { return "NewBlobsRoot" }
 func (*NewBlobsRootPacket) Kind() byte   { return NewBlobsRootMsg }
@@ -244,14 +235,14 @@ func (*GetBatchBlobsPacket) Kind() byte   { return GetBatchBlobsMsg }
 func (*BatchBlobsPacket) Name() string { return "BatchBlobs" }
 func (*BatchBlobsPacket) Kind() byte   { return BatchBlobsMsg }
 
-func (*GetCachedTransactionsRequest) Name() string { return "GetCachedTransactions" }
-func (*GetCachedTransactionsRequest) Kind() byte   { return GetCachedTransactionsMsg }
+func (*GetPendingTransactionsRequest) Name() string { return "GetPendingTransactions" }
+func (*GetPendingTransactionsRequest) Kind() byte   { return GetPendingTransactionsMsg }
 
-func (*CachedTransactionsResponse) Name() string { return "CachedTransactions" }
-func (*CachedTransactionsResponse) Kind() byte   { return CachedTransactionsMsg }
+func (*PendingTransactionsResponse) Name() string { return "PendingTransactions" }
+func (*PendingTransactionsResponse) Kind() byte   { return PendingTransactionsMsg }
 
-func (*GetCachedBlobsRequest) Name() string { return "GetCachedBlobs" }
-func (*GetCachedBlobsRequest) Kind() byte   { return GetCachedBlobsMsg }
+func (*GetPendingBlobsRequest) Name() string { return "GetPendingBlobs" }
+func (*GetPendingBlobsRequest) Kind() byte   { return GetPendingBlobsMsg }
 
-func (*CachedBlobsResponse) Name() string { return "CachedBlobs" }
-func (*CachedBlobsResponse) Kind() byte   { return CachedBlobsMsg }
+func (*PendingBlobsResponse) Name() string { return "PendingBlobs" }
+func (*PendingBlobsResponse) Kind() byte   { return PendingBlobsMsg }
