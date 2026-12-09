@@ -399,60 +399,15 @@ func (h *beaconHandler) selectBlobTransferPeers(excludePeer *string) []*beaconPe
 	return transfer
 }
 
-// handleGetPendingTransactionsPacket is CL-level search for transactions by hash. It extends
-// the EL transaction retrieval by taking pending payloads into consideration. This is
-// useful for BFT consensus to find missing transactions during block processing.
+// handleGetPendingTransactionsPacket is CL-level search for transactions by hash.
+// This is a placeholder for now, as the CL does not have a transaction pool.
 func (h *beaconHandler) handleGetPendingTransactionsPacket(peer *beacon.Peer, packet *beacon.GetPendingTransactionsPacket) error {
-	// Gather transactions until the fetch or network limits is reached
-	var (
-		bytes   int
-		hashes  []common.Hash
-		txs     []rlp.RawValue
-		lookups int
-	)
-	for _, hash := range packet.GetPendingTransactionsRequest {
-		if bytes >= softResponseLimit || len(txs) >= maxTxServe || lookups >= 2*maxTxServe {
-			break
-		}
-		lookups++
-		// First try to find it from the EL txpool.
-		tx := h.txpool.Get(hash)
-		if tx == nil {
-			// Then try to find the transaction from the CL.
-			tx = h.beacon.GetTransaction(hash)
-		}
-		// If not found, skip it.
-		if tx == nil {
-			continue
-		}
-		// Encode the full transaction, even though the blob sidecar is large.
-		encoded, err := rlp.EncodeToBytes(tx)
-		if err != nil {
-			log.Error("Failed to encoded transaction in beacon handler", "hash", hash, "err", err)
-			return err
-		}
-		hashes = append(hashes, hash)
-		txs = append(txs, encoded)
-		bytes += len(encoded)
-	}
-	return peer.ReplyPendingTransactionsRLP(packet.RequestId, hashes, txs)
+	return peer.ReplyPendingTransactionsRLP(packet.RequestId, []common.Hash{}, []rlp.RawValue{})
 }
 
+// handlePendingTransactions is CL-level notification of transactions by hash.
+// This is a placeholder for now, as the CL does not have a transaction pool.
 func (h *beaconHandler) handlePendingTransactions(peer *beacon.Peer, packet *beacon.PendingTransactionsPacket) error {
-	// If we receive any blob transactions missing sidecars, or with
-	// sidecars that don't correspond to the versioned hashes reported
-	// in the header, disconnect from the sending peer.
-	for _, tx := range packet.PendingTransactionsResponse {
-		if tx.Type() == types.BlobTxType {
-			if tx.BlobTxSidecar() == nil {
-				return errors.New("received sidecar-less blob transaction")
-			}
-			if err := tx.BlobTxSidecar().ValidateBlobCommitmentHashes(tx.BlobHashes()); err != nil {
-				return err
-			}
-		}
-	}
-	h.beacon.NotifyTransactions(packet.PendingTransactionsResponse)
 	return nil
 }
 

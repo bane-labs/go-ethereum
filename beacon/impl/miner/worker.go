@@ -310,18 +310,6 @@ func (w *worker) commit(block *types.Block, versionedHashes []common.Hash, reque
 	return nil
 }
 
-// getTransaction tries to find a transaction from the pending transaction cache.
-func (w *worker) getTransaction(hash common.Hash) *types.Transaction {
-	// TODO: remove this when BEACON protocol is upgraded, for now we return nothing.
-	return nil
-}
-
-// cacheTransactions adds transactions to the pending transaction cache, so mark as
-// seen during this round of consensus.
-func (w *worker) cacheTransactions(txs []*types.Transaction) {
-	// TODO: remove this when BEACON protocol is upgraded, for now we return nothing.
-}
-
 // hasBlobs checks if the pending cache has all the blobs for the given hashes.
 func (w *worker) hasBlobs(hashes []common.Hash) bool {
 	// The pending payload is also protected by the fork mutex, here we borrow it.

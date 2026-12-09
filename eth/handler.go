@@ -123,8 +123,6 @@ type Beacon interface {
 	)
 	NotifyBlockAnnon(peer string, hash common.Hash, number uint64, time time.Time)
 	EnqueueBlock(peer string, block *types.Block)
-	GetTransaction(hash common.Hash) *types.Transaction
-	NotifyTransactions(txs []*types.Transaction)
 	GetBlob(hash common.Hash) (hexutil.Bytes, hexutil.Bytes, []hexutil.Bytes)
 	RequestBlobs(hashes []common.Hash) []common.Hash
 	NotifyBlobs(blobs *engine.BlobsBundle)
