@@ -181,8 +181,7 @@ type DBFT struct {
 	// about a new consensus payload to be sent.
 	broadcast func(m *dbftproto.Message) error
 
-	// requestBlobs is a callback which is called after PrepareRequestExtension
-	// fork to request the missing blob sidecar parts from neighbor nodes.
+	// requestBlobs is a callback which requests the missing blob sidecar parts from neighbor nodes.
 	// Incoming sidecar parts are checked against prepareRequest-level map of
 	// missing sidecar part hashes. If a subsequent incoming sidecar part was
 	// found, then it'll be sent to the buffered blobEvents channel.
@@ -665,12 +664,6 @@ func (c *DBFT) stopTxFlowCb() {
 
 // newPrepareRequestCb is a dbft library setting callback.
 func (c *DBFT) newPrepareRequestCb(ts uint64, nonce uint64, txs []*types.Transaction) dbft.PrepareRequest[common.Hash, *types.Transaction] {
-	return c.newPrepareRequestAux(ts, nonce, txs)
-}
-
-// newPrepareRequestAux is a generic implementation of newPrepareRequestCb capable of creating
-// both legacy and extended formats of prepareRequest.
-func (c *DBFT) newPrepareRequestAux(ts uint64, nonce uint64, txs []*types.Transaction) dbft.PrepareRequest[common.Hash, *types.Transaction] {
 	var req = new(prepareRequest)
 	if c.sealingProposal == nil {
 		panic("bug: sealing proposal is not initialized")
@@ -775,8 +768,7 @@ func (c *DBFT) newRecoveryRequestCb(ts uint64) dbft.RecoveryRequest {
 func (c *DBFT) newRecoveryMessageCb() dbft.RecoveryMessage[common.Hash, *types.Transaction] {
 	h := big.NewInt(int64(c.dbft.Context.BlockIndex))
 	r := &recoveryMessage{
-		version:                              c.getBlockExtraVersion(h),
-		isNeoXPrepareRequestExtensionEnabled: func(*big.Int) bool { return true },
+		version: c.getBlockExtraVersion(h),
 	}
 	return r
 }
@@ -2450,7 +2442,7 @@ func (c *DBFT) OnPayload(cp *dbftproto.Message) error {
 		return nil
 	}
 
-	p := payloadFromMessage(cp, c.getBlockExtraVersion, func(*big.Int) bool { return true })
+	p := payloadFromMessage(cp, c.getBlockExtraVersion)
 	// decode payload data into message
 	if err := p.decodeData(); err != nil {
 		log.Info("can't decode payload data", "hash", cp.Hash(), "error", err)
@@ -2497,7 +2489,7 @@ func (c *DBFT) FilterMissingBlob(blobHashes []common.Hash) []common.Hash {
 	return known
 }
 
-func payloadFromMessage(ep *dbftproto.Message, getBlockExtraVersion func(*big.Int) dbftutil.ExtraVersion, isNeoXPrepareRequestExtensionEnabled func(height *big.Int) bool) *Payload {
+func payloadFromMessage(ep *dbftproto.Message, getBlockExtraVersion func(*big.Int) dbftutil.ExtraVersion) *Payload {
 	return &Payload{
 		Message: *ep,
 		message: message{

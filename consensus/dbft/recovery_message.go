@@ -21,11 +21,6 @@ type (
 		// [dbft.WithNewRecoveryMessage] callback or based on the consensus [message]
 		// height during [message] RLP decoding.
 		version dbftutil.ExtraVersion
-		// isNeoXPrepareRequestExtensionEnabled tells whether an extended version
-		// of PrepareRequest is used at the given height. This field is filled
-		// manually either in [dbft.WithNewRecoveryMessage] callback or during
-		// [message] RLP decoding.
-		isNeoXPrepareRequestExtensionEnabled func(height *big.Int) bool
 
 		PreparationPayloads []*preparationCompact
 		PreCommitPayloads   []*preCommitCompact

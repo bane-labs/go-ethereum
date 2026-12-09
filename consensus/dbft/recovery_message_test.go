@@ -71,11 +71,8 @@ func TestRecoverMessage_RLP(t *testing.T) {
 	bytes, err := rlp.EncodeToBytes(rm)
 	require.NoError(t, err)
 
-	decoded := &recoveryMessage{
-		isNeoXPrepareRequestExtensionEnabled: func(*big.Int) bool { return false },
-	}
+	decoded := &recoveryMessage{}
 	err = rlp.DecodeBytes(bytes, decoded)
 	require.NoError(t, err)
-	decoded.isNeoXPrepareRequestExtensionEnabled = nil
 	require.Equal(t, rm, decoded)
 }

@@ -40,8 +40,7 @@ func (p *prepareRequest) Transactions() ([]*types.Transaction, map[common.Hash]i
 }
 
 // prepareRequestAux represents an auxiluary structure for RLP prepareRequest
-// marshalling. It holds dBFT prepareRequest message with extended transaction
-// info (the full list of transactions instead of hashes only).
+// marshalling. It holds dBFT prepareRequest message with the full list of transactions.
 type prepareRequestAux struct {
 	SealingProposal *types.Header
 	Txs             []*types.Transaction
