@@ -644,23 +644,30 @@ watchLoop:
 						// Send failed, just resend and set transaction hash.
 						if item.TxHash == nil {
 							needRetry = true
-						}
-
-						// Send successfully, wait 3 blocks to check transaction status.
-						if item.TxHash != nil && currentHeight-item.SendHeight == 3 {
+						} else if currentHeight < item.SendHeight+3 {
+							// Wait 3 blocks before checking transaction status.
+							retryList = append(retryList, item)
+							continue
+						} else {
 							receipt, err := c.txAPI.GetTransactionReceipt(context.Background(), *item.TxHash)
 							if err != nil {
 								needRetry = true
 								log.Error("DKG get transaction receipt failed", "err", err, "txHash", item.TxHash)
-							} else if receipt["status"] != types.ReceiptStatusSuccessful {
-								needRetry = true
-								log.Error("DKG get transaction receipt status error", "txHash", item.TxHash, "status", receipt["status"])
+							} else {
+								status, ok := receipt["status"].(hexutil.Uint64)
+								if !ok || uint64(status) != types.ReceiptStatusSuccessful {
+									needRetry = true
+									log.Error("DKG get transaction receipt status error", "txHash", item.TxHash, "status", receipt["status"])
+								}
 							}
 						}
 
 						var err error
 						if needRetry {
-							item.TxHash, err = sendTransactionToKeyManagement(c.txAPI, c.signer, item.Method, item.ZKVersion, item.Params...)
+							c.lock.RLock()
+							signer := c.signer
+							c.lock.RUnlock()
+							item.TxHash, err = sendTransactionToKeyManagement(c.txAPI, signer, item.Method, item.ZKVersion, item.Params...)
 							if err != nil {
 								retryList = append(retryList, item)
 								log.Error("DKG retry sending transaction failed", "currentHeight", currentHeight, "method", item.Method, "err", err)
