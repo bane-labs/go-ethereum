@@ -34,7 +34,7 @@ func TestPrepareRequest_RLP(t *testing.T) {
 			ExcessBlobGas:    nil,
 			ParentBeaconRoot: nil,
 		},
-		TxHashes:         []common.Hash{common.Hash{}},
+		Txs:              []*types.Transaction{},
 		ParentSealHashV0: common.Hash{1, 2, 3},
 		ParentExtra:      []byte{1, 2, 3},
 	}
