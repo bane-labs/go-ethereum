@@ -84,7 +84,9 @@ func VerifyHeaders(headers []*types.Header) bool {
 			hasher := sha3.NewLegacyKeccak256()
 			hasher.Write(b.Bytes())
 			// Verify sigs
-			return verifyMultiSigs(hasher.Sum(nil), sigs, addrs)
+			if !verifyMultiSigs(hasher.Sum(nil), sigs, addrs) {
+				return false
+			}
 		case dbftutil.ExtraV1, dbftutil.ExtraV2:
 			if len(extra) < 2 {
 				return false
@@ -116,12 +118,21 @@ func VerifyHeaders(headers []*types.Header) bool {
 				}
 				// Verify CNs
 				exactConsensus := common.BytesToHash(crypto.Keccak256(addrBytes))
+				parentExtra := dbftutil.Extra(parent.Extra)
+				if len(parentExtra) < 1 {
+					return false
+				}
 				var expectConsensus common.Hash
-				switch dbftutil.Extra(parent.Extra).Version() {
+				switch parentExtra.Version() {
 				case dbftutil.ExtraV0:
 					expectConsensus = parent.MixDigest
 				case dbftutil.ExtraV1, dbftutil.ExtraV2:
+					if len(parentExtra) < 2+common.HashLength {
+						return false
+					}
 					expectConsensus = common.BytesToHash(parent.Extra[2 : 2+common.HashLength])
+				default:
+					return false
 				}
 				if exactConsensus != expectConsensus {
 					return false
@@ -132,7 +143,9 @@ func VerifyHeaders(headers []*types.Header) bool {
 				hasher := sha3.NewLegacyKeccak256()
 				hasher.Write(b.Bytes())
 				// Verify sigs
-				return verifyMultiSigs(hasher.Sum(nil), sigs, addrs)
+				if !verifyMultiSigs(hasher.Sum(nil), sigs, addrs) {
+					return false
+				}
 			case dbftutil.ExtraV1ThresholdScheme:
 				// Check format
 				if len(extra) != dbftutil.HashableExtraV1Len+tpke.PublicKeyLen+tpke.SignatureLen {
@@ -166,7 +179,9 @@ func VerifyHeaders(headers []*types.Header) bool {
 					sig.Neg(sig)
 				}
 				// Verify sig
-				return verifyBLSSig(hash, sig, pk)
+				if !verifyBLSSig(hash, sig, pk) {
+					return false
+				}
 			default:
 				return false
 			}
