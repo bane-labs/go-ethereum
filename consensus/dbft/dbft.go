@@ -1252,11 +1252,14 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		// No need to reinitialize static pool since it was already initialized in verifyPreBlockCb.
 		// Reset the static pool after processing all transactions.
 		for i := range pre.transactions {
+			isEnvelope := j < len(pre.envelopesData) && pre.envelopesData[j].index == i
 			sender, err := types.Sender(signer, pre.transactions[i])
 			if err != nil || skipAccounts[sender] {
+				if isEnvelope {
+					j++
+				}
 				continue
 			}
-			isEnvelope := j < len(pre.envelopesData) && pre.envelopesData[j].index == i
 			if !isEnvelope || // pre.transactions[i] is not an envelope, use it as-is.
 				decryptedTxsBytes[j] == nil { // pre.transactions[i] is Envelope, but its content failed to be decrypted, use Envelope as-is.
 				if isEnvelope {
