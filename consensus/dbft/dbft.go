@@ -817,8 +817,8 @@ func (c *DBFT) verifyCommitCb(p dbft.ConsensusPayload[common.Hash, *types.Transa
 // verifyPrepareRequestCb is a dbft library setting callback.
 func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *types.Transaction]) error {
 	req := p.GetPrepareRequest().(*prepareRequest)
-	if req.SealingProposal == nil {
-		return errors.New("failed to verify PrepareRequest: sealing proposal is nil")
+	if req.SealingProposal == nil || req.SealingProposal.Number == nil || req.SealingProposal.Number.Sign() <= 0 {
+		return errors.New("failed to verify PrepareRequest: invalid sealing proposal")
 	}
 	// Do not verify MixDigest since it depends on block state and will be verified once all transactions
 	// are fetched.
@@ -1969,6 +1969,9 @@ func (c *DBFT) inturn(validatorIndex byte, blockNum uint64) bool {
 }
 
 func (c *DBFT) verifyExtra(sealHashBytes []byte, extra dbftutil.Extra, parentNextConsensus common.Hash, parentExtra dbftutil.Extra) error {
+	if len(extra) < dbftutil.ExtraVersionLen {
+		return errMissingVanity
+	}
 	switch v := extra.Version(); v {
 	case dbftutil.ExtraV0:
 		// Resolve the authorization key and check against signers.
@@ -1986,6 +1989,9 @@ func (c *DBFT) verifyExtra(sealHashBytes []byte, extra dbftutil.Extra, parentNex
 		}
 		return nil
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:
+		if len(extra) < dbftutil.ExtraVersionLen+dbftutil.ExtraV1SignatureSchemeLen {
+			return fmt.Errorf("extra-data too short: %d", len(extra))
+		}
 		switch ss := extra.SignatureScheme(); ss {
 		case dbftutil.ExtraV1ECDSAScheme:
 			vals, sigs, err := extra.ECDSASigners(len(c.config.StandByValidators))
@@ -1995,12 +2001,18 @@ func (c *DBFT) verifyExtra(sealHashBytes []byte, extra dbftutil.Extra, parentNex
 			nextConsensus := dbftutil.GetNextConsensusHash(vals)
 
 			// Retrieve backup NextConsensus for multisignature scheme from parent's Extra.
+			if len(parentExtra) < dbftutil.ExtraVersionLen {
+				return fmt.Errorf("parent extra-data too short: %d", len(parentExtra))
+			}
 			var expected common.Hash
 			switch pv := parentExtra.Version(); pv {
 			case dbftutil.ExtraV0:
 				expected = parentNextConsensus
 			case dbftutil.ExtraV1, dbftutil.ExtraV2:
 				var offset = dbftutil.ExtraVersionLen + dbftutil.ExtraV1SignatureSchemeLen
+				if len(parentExtra) < offset+common.HashLength {
+					return fmt.Errorf("parent extra-data too short: %d", len(parentExtra))
+				}
 				expected.SetBytes(parentExtra[offset : offset+common.HashLength])
 			default:
 				return fmt.Errorf("%w of parent block: %d", dbftutil.ErrUnexpectedExtraVersion, pv)
@@ -2684,6 +2696,9 @@ func honestSealHash(header *types.Header) ([]byte, error) {
 	case dbftutil.ExtraV0:
 		sealHash = HonestSealHashV0(header).Bytes()
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:
+		if len(extra) < dbftutil.ExtraVersionLen+dbftutil.ExtraV1SignatureSchemeLen {
+			return nil, fmt.Errorf("extra-data too short: %d", len(extra))
+		}
 		switch ss := extra.SignatureScheme(); ss {
 		case dbftutil.ExtraV1ECDSAScheme:
 			sealHash = HonestSealHashV0(header).Bytes()
