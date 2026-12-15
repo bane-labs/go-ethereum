@@ -360,6 +360,11 @@ func (f *BlockFetcher) loop() {
 				f.forgetHash(hash)
 			}
 		}
+		for hash, announce := range f.completing {
+			if time.Since(announce.time) > 2*fetchTimeout {
+				f.forgetHash(hash)
+			}
+		}
 		// Import any queued blocks that could potentially fit
 		height := f.chainHeight()
 		for !f.queue.Empty() {
@@ -521,6 +526,7 @@ func (f *BlockFetcher) loop() {
 
 				// If the block still didn't arrive, queue for completion
 				if f.getBlock(hash) == nil {
+					announce.time = time.Now()
 					request[announce.origin] = append(request[announce.origin], hash)
 					f.completing[hash] = announce
 				}
@@ -577,7 +583,7 @@ func (f *BlockFetcher) loop() {
 							}
 							result := make(map[common.Hash]*bal.BlockAccessList)
 							for i, hash := range balHashes {
-								if balList[i] != nil {
+								if i < len(balList) && balList[i] != nil {
 									result[hash] = balList[i]
 								}
 							}
@@ -628,10 +634,9 @@ func (f *BlockFetcher) loop() {
 							case <-timeout.C:
 								f.dropPeer(peer)
 								return
-							case balMap = <-balsCh:
-								if balMap == nil {
-									f.dropPeer(peer)
-									return
+							case fetched := <-balsCh:
+								if fetched != nil {
+									balMap = fetched
 								}
 							}
 						}
@@ -947,6 +952,10 @@ func (f *BlockFetcher) enqueue(peer string, header *types.Header, block *types.B
 // block's number is at the same height as the current import phase, it updates
 // the phase states accordingly.
 func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
+	if op.block == nil {
+		f.forgetBlock(op.hash())
+		return
+	}
 	peer := op.origin
 	block := op.block
 	hash := block.Hash()
@@ -954,7 +963,12 @@ func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
 	// Run the import on a new thread
 	log.Debug("Importing propagated block", "peer", peer, "number", block.Number(), "hash", hash)
 	go func() {
-		defer func() { f.done <- hash }()
+		defer func() {
+			select {
+			case f.done <- hash:
+			case <-f.quit:
+			}
+		}()
 		// Quickly validate the header and propagate the block if it passes
 		switch err := f.verifyHeader(block.Header()); err {
 		case nil:
@@ -973,6 +987,7 @@ func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
 		case consensus.ErrFutureBlock:
 			log.Error("Received future block", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
 			f.dropPeer(peer)
+			return
 
 		default:
 			// Something went very wrong, drop the peer
