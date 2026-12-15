@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/log"
@@ -83,7 +84,11 @@ func (miner *Miner) RequestNewPayload() error {
 	if !miner.worker.isMining() {
 		return errors.New("working not mining")
 	}
-	miner.worker.startCh <- struct{}{}
+	select {
+	case miner.worker.startCh <- struct{}{}:
+	case <-miner.exitCh:
+	default:
+	}
 	return nil
 }
 
@@ -111,7 +116,11 @@ func (miner *Miner) RequestBlobs(hashes []common.Hash) []common.Hash {
 
 // NotifyBlobs notifies the miner about blob data seen in the beacon protocol.
 func (miner *Miner) NotifyBlobs(bundle *engine.BlobsBundle) {
-	if len(bundle.Blobs) == 0 {
+	if bundle == nil || len(bundle.Blobs) == 0 {
+		return
+	}
+	if len(bundle.Commitments) != len(bundle.Blobs) || len(bundle.Proofs) != len(bundle.Blobs)*kzg4844.CellProofsPerBlob {
+		log.Warn("Invalid blob bundle lengths", "blobs", len(bundle.Blobs), "commitments", len(bundle.Commitments), "proofs", len(bundle.Proofs))
 		return
 	}
 	hashes := make([]common.Hash, 0, len(bundle.Commitments))
@@ -196,11 +205,17 @@ func (miner *Miner) update() {
 }
 
 func (miner *Miner) Start() {
-	miner.startCh <- struct{}{}
+	select {
+	case miner.startCh <- struct{}{}:
+	case <-miner.exitCh:
+	}
 }
 
 func (miner *Miner) Stop() {
-	miner.stopCh <- struct{}{}
+	select {
+	case miner.stopCh <- struct{}{}:
+	case <-miner.exitCh:
+	}
 }
 
 func (miner *Miner) Close() {
