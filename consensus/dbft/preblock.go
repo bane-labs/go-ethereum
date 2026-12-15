@@ -134,7 +134,7 @@ func (b *PreBlock) SetTransactions(txx []*types.Transaction) {
 				// it as a simple transaction.
 				continue
 			}
-			if d.dkgRound < min(1, b.dkgRound-1) || b.dkgRound < d.dkgRound {
+			if b.dkgRound == 0 || d.dkgRound < max(1, b.dkgRound-1) || b.dkgRound < d.dkgRound {
 				// Envelope not from current/previous DKG round, won't be decoded.
 				continue
 			}
