@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/big"
 	"math/rand"
+	"sync/atomic"
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
@@ -57,7 +58,7 @@ type fetchingTask struct {
 	block        *types.Block // The block to fetch sidecars for
 	time         time.Time    // The time of the task created
 	fetchingTime time.Time    // The time when the fetch was attempted
-	retryCount   int          // The number of times the task has been retried
+	retryCount   atomic.Int32 // The number of times the task has been retried
 }
 
 // blobAnnounce represents a notification of a new block hash potentially having blob sidecars available.
@@ -230,14 +231,18 @@ func (f *SidecarFetcher) loop() {
 			// Periodically clean out any abandoned fetches
 			earliestHeight := fetchHeight
 			for hash, task := range f.fetching {
-				if task.retryCount > maxRetryCount {
+				if task.retryCount.Load() > maxRetryCount {
 					f.forgetHash(hash)
 					if f.chain.GetBlockByHash(hash) == nil {
 						// If a block is found to be missing, then the fetchHeight
 						// should be rolled back to the height of the previous block
 						// of that particular block. If multiple blocks are missing,
 						// the minimum height among them should be taken.
-						earliestHeight = min(earliestHeight, task.block.NumberU64()-1)
+						if n := task.block.NumberU64(); n > 0 {
+							earliestHeight = min(earliestHeight, n-1)
+						} else {
+							earliestHeight = 0
+						}
 						continue
 					} else if !f.fs.ShouldRetain(task.block.Number()) {
 						continue
@@ -248,7 +253,11 @@ func (f *SidecarFetcher) loop() {
 							log.Warn("Deep-fetching sidecars failed", "hash", hash, "err", err)
 							return
 						} else {
-							f.done <- hash
+							select {
+							case f.done <- hash:
+							case <-f.quit:
+								return
+							}
 							f.announceSidecars(hash)
 						}
 					}()
@@ -322,7 +331,7 @@ func (f *SidecarFetcher) loop() {
 
 					// The count is incremented only when the request is successful.
 					for _, task := range tasks {
-						task.retryCount++
+						task.retryCount.Add(1)
 					}
 
 					timeout := time.NewTimer(2 * fetchTimeout) // 2x leeway before dropping the peer
@@ -332,6 +341,10 @@ func (f *SidecarFetcher) loop() {
 					case res := <-resCh:
 						res.Done <- nil
 						list := *res.Res.(*beacon.BatchBlobsResponse)
+						if len(list) > len(tasks) {
+							f.dropPeer(peer)
+							return
+						}
 						for i := 0; i < len(list); i++ {
 							f.importSidecars(peer, tasks[i], list[i])
 						}
@@ -367,7 +380,11 @@ func (f *SidecarFetcher) rescheduleFetch(fetch *time.Timer) {
 			earliest = task.time
 		}
 	}
-	fetch.Reset(arriveTimeout - time.Since(earliest))
+	delay := arriveTimeout - time.Since(earliest)
+	if delay <= 0 {
+		delay = gatherSlack
+	}
+	fetch.Reset(delay)
 }
 
 // importSidecars spawns a new goroutine to run sidecars insertion into the chain.
@@ -384,7 +401,12 @@ func (f *SidecarFetcher) importSidecars(peer string, task *fetchingTask, sidecar
 			return
 		}
 
-		defer func() { f.done <- block.Hash() }()
+		defer func() {
+			select {
+			case f.done <- block.Hash():
+			case <-f.quit:
+			}
+		}()
 
 		// Run the actual import and log any issues
 		if err := f.fs.InsertBlobsWithoutValidation(block.Header(), sidecars); err != nil {
