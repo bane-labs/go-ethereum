@@ -653,12 +653,9 @@ watchLoop:
 							if err != nil {
 								needRetry = true
 								log.Error("DKG get transaction receipt failed", "err", err, "txHash", item.TxHash)
-							} else {
-								status, ok := receipt["status"].(hexutil.Uint64)
-								if !ok || uint64(status) != types.ReceiptStatusSuccessful {
-									needRetry = true
-									log.Error("DKG get transaction receipt status error", "txHash", item.TxHash, "status", receipt["status"])
-								}
+							} else if !isSuccessfulReceiptStatus(receipt["status"]) {
+								needRetry = true
+								log.Error("DKG get transaction receipt status error", "txHash", item.TxHash, "status", receipt["status"])
 							}
 						}
 
@@ -1124,4 +1121,17 @@ func encodeMessages(encryptedFis [][]byte, rs []*big.Int, nonces [][]byte) [][]b
 		result = append(result, append(prefix, encryptedFis[i]...))
 	}
 	return result
+}
+
+func isSuccessfulReceiptStatus(status any) bool {
+	switch s := status.(type) {
+	case hexutil.Uint:
+		return uint64(s) == types.ReceiptStatusSuccessful
+	case hexutil.Uint64:
+		return uint64(s) == types.ReceiptStatusSuccessful
+	case uint64:
+		return s == types.ReceiptStatusSuccessful
+	default:
+		return false
+	}
 }
