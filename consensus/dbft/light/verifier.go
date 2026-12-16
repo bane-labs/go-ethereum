@@ -43,11 +43,12 @@ func VerifyHeaders(headers []*types.Header) bool {
 			return false
 		}
 		extra := dbftutil.Extra(current.Extra)
-		if len(extra) < 1 {
+		v, err := extra.ParseVersion()
+		if err != nil {
 			return false
 		}
 
-		switch extra.Version() {
+		switch v {
 		case dbftutil.ExtraV0:
 			// Check format
 			var n, f int
@@ -88,9 +89,6 @@ func VerifyHeaders(headers []*types.Header) bool {
 				return false
 			}
 		case dbftutil.ExtraV1, dbftutil.ExtraV2:
-			if len(extra) < 2 {
-				return false
-			}
 			switch extra.SignatureScheme() {
 			case dbftutil.ExtraV1ECDSAScheme:
 				// Check format
@@ -119,17 +117,15 @@ func VerifyHeaders(headers []*types.Header) bool {
 				// Verify CNs
 				exactConsensus := common.BytesToHash(crypto.Keccak256(addrBytes))
 				parentExtra := dbftutil.Extra(parent.Extra)
-				if len(parentExtra) < 1 {
+				pv, err := parentExtra.ParseVersion()
+				if err != nil {
 					return false
 				}
 				var expectConsensus common.Hash
-				switch parentExtra.Version() {
+				switch pv {
 				case dbftutil.ExtraV0:
 					expectConsensus = parent.MixDigest
 				case dbftutil.ExtraV1, dbftutil.ExtraV2:
-					if len(parentExtra) < 2+common.HashLength {
-						return false
-					}
 					expectConsensus = common.BytesToHash(parent.Extra[2 : 2+common.HashLength])
 				default:
 					return false
