@@ -41,7 +41,10 @@ func newBlobCache(max int) *blobCache {
 // entry. Only blobs in the provided hash list will be added.
 // If a blob is already in the cache, it will not be added again.
 func (bc *blobCache) Add(hashes []common.Hash, bundle *engine.BlobsBundle) {
-	if bc.max <= 0 {
+	if bc.max <= 0 || bundle == nil {
+		return
+	}
+	if len(bundle.Commitments) != len(bundle.Blobs) || len(bundle.Proofs) != len(bundle.Blobs)*kzg4844.CellProofsPerBlob {
 		return
 	}
 	now := time.Now()

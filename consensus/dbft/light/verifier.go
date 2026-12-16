@@ -43,11 +43,12 @@ func VerifyHeaders(headers []*types.Header) bool {
 			return false
 		}
 		extra := dbftutil.Extra(current.Extra)
-		if len(extra) < 1 {
+		v, err := extra.ParseVersion()
+		if err != nil {
 			return false
 		}
 
-		switch extra.Version() {
+		switch v {
 		case dbftutil.ExtraV0:
 			// Check format
 			var n, f int
@@ -84,11 +85,10 @@ func VerifyHeaders(headers []*types.Header) bool {
 			hasher := sha3.NewLegacyKeccak256()
 			hasher.Write(b.Bytes())
 			// Verify sigs
-			return verifyMultiSigs(hasher.Sum(nil), sigs, addrs)
-		case dbftutil.ExtraV1, dbftutil.ExtraV2:
-			if len(extra) < 2 {
+			if !verifyMultiSigs(hasher.Sum(nil), sigs, addrs) {
 				return false
 			}
+		case dbftutil.ExtraV1, dbftutil.ExtraV2:
 			switch extra.SignatureScheme() {
 			case dbftutil.ExtraV1ECDSAScheme:
 				// Check format
@@ -116,12 +116,19 @@ func VerifyHeaders(headers []*types.Header) bool {
 				}
 				// Verify CNs
 				exactConsensus := common.BytesToHash(crypto.Keccak256(addrBytes))
+				parentExtra := dbftutil.Extra(parent.Extra)
+				pv, err := parentExtra.ParseVersion()
+				if err != nil {
+					return false
+				}
 				var expectConsensus common.Hash
-				switch dbftutil.Extra(parent.Extra).Version() {
+				switch pv {
 				case dbftutil.ExtraV0:
 					expectConsensus = parent.MixDigest
 				case dbftutil.ExtraV1, dbftutil.ExtraV2:
 					expectConsensus = common.BytesToHash(parent.Extra[2 : 2+common.HashLength])
+				default:
+					return false
 				}
 				if exactConsensus != expectConsensus {
 					return false
@@ -132,7 +139,9 @@ func VerifyHeaders(headers []*types.Header) bool {
 				hasher := sha3.NewLegacyKeccak256()
 				hasher.Write(b.Bytes())
 				// Verify sigs
-				return verifyMultiSigs(hasher.Sum(nil), sigs, addrs)
+				if !verifyMultiSigs(hasher.Sum(nil), sigs, addrs) {
+					return false
+				}
 			case dbftutil.ExtraV1ThresholdScheme:
 				// Check format
 				if len(extra) != dbftutil.HashableExtraV1Len+tpke.PublicKeyLen+tpke.SignatureLen {
@@ -166,7 +175,9 @@ func VerifyHeaders(headers []*types.Header) bool {
 					sig.Neg(sig)
 				}
 				// Verify sig
-				return verifyBLSSig(hash, sig, pk)
+				if !verifyBLSSig(hash, sig, pk) {
+					return false
+				}
 			default:
 				return false
 			}

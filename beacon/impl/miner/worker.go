@@ -2,6 +2,7 @@ package miner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -114,7 +115,10 @@ func newWorker(eth Backend, rpc *rpc.Client, feeRecipient common.Address, should
 // startMining sets the mining status as 1 and triggers new work submitting.
 func (w *worker) startMining() {
 	w.mining.Store(true)
-	w.startCh <- struct{}{}
+	select {
+	case w.startCh <- struct{}{}:
+	default:
+	}
 }
 
 // stopMining sets the mining status as 0.
@@ -229,11 +233,11 @@ func (w *worker) requestWork(timestamp uint64) {
 		w.pendingPayloadID = resp.PayloadID
 	}
 	payload, err := w.getPayload(w.pendingPayloadID)
+	w.pendingPayloadID = nil
 	if err != nil {
 		log.Error("Failed to fetch payload", "err", err)
 		return
 	}
-	w.pendingPayloadID = nil
 
 	// Rebuild the block from execution payload.
 	var versionedHashes []common.Hash
@@ -367,7 +371,10 @@ func (w *worker) feedback(block *types.Block, reorgCheck bool) error {
 		return err
 	}
 	if status.Status == engine.INVALID {
-		return fmt.Errorf("block rejected by EL, err: %v", *status.ValidationError)
+		if status.ValidationError != nil {
+			return fmt.Errorf("block rejected by EL, err: %v", *status.ValidationError)
+		}
+		return errors.New("block rejected by EL")
 	}
 
 	// Set head based on reorg check. But if the block is not inserted to EL database,

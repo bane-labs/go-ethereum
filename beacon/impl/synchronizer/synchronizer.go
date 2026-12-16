@@ -57,6 +57,7 @@ type Synchronizer struct {
 	lock          sync.RWMutex           // Mutex to protect the synchronizer state
 	syncing       atomic.Bool            // Whether the synchronizer is syncing
 	initialSynced atomic.Bool            // Whether the synchronizer has ever been synced
+	closed        atomic.Bool            // Whether the synchronizer has been closed
 	db            ethdb.KeyValueStore    // The database to store the latest trusted head for beacon sync
 
 	startCh chan *types.Header // Channel to signal the synchronizer to start
@@ -80,7 +81,7 @@ func New(localFinalized *types.Block, lightVerify LightVerifyFn, lightSync Light
 	}
 	// Try to load the latest trusted head for beacon sync from database, in case of restart.
 	if trustedHead := rawdb.ReadBeaconSyncTrustedHead(s.db); trustedHead != nil {
-		if trustedHead.Number().Cmp(localFinalized.Number()) > 0 {
+		if localFinalized == nil || trustedHead.Number().Cmp(localFinalized.Number()) > 0 {
 			s.trustedHead = trustedHead
 			s.latestHead = trustedHead
 			log.Info("Loaded trusted head from database", "hash", trustedHead.Hash(), "number", trustedHead.NumberU64())
@@ -92,8 +93,16 @@ func New(localFinalized *types.Block, lightVerify LightVerifyFn, lightSync Light
 
 // Start starts the initial sync
 func (s *Synchronizer) Start() {
-	s.startCh <- s.trustedHead.Header()
-	s.syncing.Store(true)
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.closed.Load() || s.trustedHead == nil {
+		return
+	}
+	select {
+	case s.startCh <- s.trustedHead.Header():
+		s.syncing.Store(true)
+	default:
+	}
 }
 
 // Update updates the trusted header, without any verification.
@@ -152,18 +161,21 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 	for h, choice := range s.pendingChains {
 		// First see if extend, since for a new pending chain, finalize is the latest.
 		if block.ParentHash() == choice.latest.Hash() {
-			if s.lightVerify([]*types.Header{choice.latest.Header(), block.Header()}) {
-				choice.finalized = choice.latest
-				choice.latest = block
-				s.pendingChains[h] = choice
+			if !s.lightVerify([]*types.Header{choice.latest.Header(), block.Header()}) {
+				return errInvalidLightHeader
 			}
+			choice.finalized = choice.latest
+			choice.latest = block
+			s.pendingChains[h] = choice
 			s.merge(h)
 			return nil
 		}
 		// Then check if there is reorg or extend on cached chain choices.
 		if block.ParentHash() == choice.finalized.Hash() {
-			if s.lightVerify([]*types.Header{choice.finalized.Header(), block.Header()}) &&
-				block.Difficulty().Cmp(choice.latest.Difficulty()) > 0 {
+			if !s.lightVerify([]*types.Header{choice.finalized.Header(), block.Header()}) {
+				return errInvalidLightHeader
+			}
+			if block.Difficulty().Cmp(choice.latest.Difficulty()) > 0 {
 				choice.latest = block
 				s.pendingChains[h] = choice
 			}
@@ -190,9 +202,12 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 	}
 	s.merge(block.ParentHash())
 	// If there's no light syncing trying to connect the pending chains, then start one.
-	if !s.syncing.Load() {
-		s.startCh <- s.trustedHead.Header()
-		s.syncing.Store(true)
+	if !s.syncing.Load() && !s.closed.Load() && s.trustedHead != nil {
+		select {
+		case s.startCh <- s.trustedHead.Header():
+			s.syncing.Store(true)
+		default:
+		}
 	}
 	return nil
 }
@@ -203,7 +218,7 @@ func (s *Synchronizer) BeaconExtend(verifiedHeaderHashes []common.Hash, finalize
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	if verifiedHeaderHashes[0] != s.trustedHead.Hash() {
+	if len(verifiedHeaderHashes) == 0 || verifiedHeaderHashes[0] != s.trustedHead.Hash() {
 		return false, errExtendStartMismatch
 	}
 	// Try to connect pending chains.
@@ -243,7 +258,11 @@ func (s *Synchronizer) Stop() {
 
 // Close closes the synchronizer.
 func (s *Synchronizer) Close() {
-	close(s.startCh)
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.closed.CompareAndSwap(false, true) {
+		close(s.startCh)
+	}
 }
 
 // Syncing returns whether the synchronizer is currently syncing.
@@ -291,6 +310,7 @@ func (s *Synchronizer) finalize() {
 		// If the pending chain's latest block is finalized.
 		if choice.latest.Number().Cmp(s.trustedHead.Number()) <= 0 {
 			delete(s.pendingChains, h)
+			continue
 		}
 		// If the pending chain's paren
 		if h == s.latestHead.Hash() {

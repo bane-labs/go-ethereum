@@ -41,9 +41,6 @@ func New(eth miner.Backend, downloader miner.Downloader, rpc *rpc.Client, coinba
 		miner:   miner.New(eth, downloader, rpc, coinbase, shouldPreserve, blobFilter),
 		blockCh: make(chan *types.Block),
 	}
-
-	b.wg.Add(1)
-	go b.minedBroadcastLoop()
 	return b
 }
 
@@ -87,16 +84,24 @@ func (b *Beacon) StartBlockFetcher(broadcastBlock fetcher.BlockBroadcasterFn, dr
 		broadcastBlock, b.InsertBlock, b.InformNewBlock,
 		dropPeer, blockDataFetcher)
 	b.blockFetcher.Start()
+	if b.broadcastBlock != nil {
+		b.wg.Add(1)
+		go b.minedBroadcastLoop()
+	}
 }
 
 // EnqueueBlock sends a received block to beacon for further injection.
 func (b *Beacon) EnqueueBlock(peer string, block *types.Block) {
-	b.blockFetcher.Enqueue(peer, block)
+	if b.blockFetcher != nil {
+		b.blockFetcher.Enqueue(peer, block)
+	}
 }
 
 // NotifyBlockAnnon sends a received block announcement to beacon for further download.
 func (b *Beacon) NotifyBlockAnnon(peer string, hash common.Hash, number uint64, time time.Time) {
-	b.blockFetcher.Notify(peer, hash, number, time)
+	if b.blockFetcher != nil {
+		b.blockFetcher.Notify(peer, hash, number, time)
+	}
 }
 
 // InsertBlock is a universal block insert function to feed block back to EL.
@@ -106,7 +111,16 @@ func (b *Beacon) InsertBlock(block *types.Block) error {
 	}
 	// Update the synchronizer if the EL chain is extended, here only evaluate the height.
 	if latest := b.chain.CurrentHeader(); b.synchronizer != nil && latest.Number.Cmp(block.Number()) >= 0 {
-		b.synchronizer.Update(b.chain.GetBlockByHash(latest.ParentHash), b.chain.GetBlockByHash(latest.Hash()))
+		latestBlock := b.chain.GetBlockByHash(latest.Hash())
+		finalized := latestBlock
+		if latest.Number.Sign() > 0 {
+			if parent := b.chain.GetBlockByHash(latest.ParentHash); parent != nil {
+				finalized = parent
+			}
+		}
+		if finalized != nil && latestBlock != nil {
+			b.synchronizer.Update(finalized, latestBlock)
+		}
 	}
 	return nil
 }
@@ -135,7 +149,7 @@ func (b *Beacon) InformNewBlock(block *types.Block) error {
 		if err != nil {
 			return err
 		}
-		b.miner.DispatchBlock(block, true)
+		return b.miner.DispatchBlock(block, true)
 	}
 	return nil
 }
@@ -209,7 +223,9 @@ func (b *Beacon) SubscribeBlobEvents(ch chan<- []common.Hash) event.Subscription
 // Close closes the beacon client service.
 func (b *Beacon) Close() error {
 	b.miner.Close()
-	b.blockFetcher.Stop()
+	if b.blockFetcher != nil {
+		b.blockFetcher.Stop()
+	}
 	if b.synchronizer != nil {
 		b.synchronizer.Close()
 	}

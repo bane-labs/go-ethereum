@@ -817,8 +817,8 @@ func (c *DBFT) verifyCommitCb(p dbft.ConsensusPayload[common.Hash, *types.Transa
 // verifyPrepareRequestCb is a dbft library setting callback.
 func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *types.Transaction]) error {
 	req := p.GetPrepareRequest().(*prepareRequest)
-	if req.SealingProposal == nil {
-		return errors.New("failed to verify PrepareRequest: sealing proposal is nil")
+	if req.SealingProposal == nil || req.SealingProposal.Number == nil || req.SealingProposal.Number.Sign() <= 0 {
+		return errors.New("failed to verify PrepareRequest: invalid sealing proposal")
 	}
 	// Do not verify MixDigest since it depends on block state and will be verified once all transactions
 	// are fetched.
@@ -1252,11 +1252,14 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		// No need to reinitialize static pool since it was already initialized in verifyPreBlockCb.
 		// Reset the static pool after processing all transactions.
 		for i := range pre.transactions {
+			isEnvelope := j < len(pre.envelopesData) && pre.envelopesData[j].index == i
 			sender, err := types.Sender(signer, pre.transactions[i])
 			if err != nil || skipAccounts[sender] {
+				if isEnvelope {
+					j++
+				}
 				continue
 			}
-			isEnvelope := j < len(pre.envelopesData) && pre.envelopesData[j].index == i
 			if !isEnvelope || // pre.transactions[i] is not an envelope, use it as-is.
 				decryptedTxsBytes[j] == nil { // pre.transactions[i] is Envelope, but its content failed to be decrypted, use Envelope as-is.
 				if isEnvelope {
@@ -1966,7 +1969,11 @@ func (c *DBFT) inturn(validatorIndex byte, blockNum uint64) bool {
 }
 
 func (c *DBFT) verifyExtra(sealHashBytes []byte, extra dbftutil.Extra, parentNextConsensus common.Hash, parentExtra dbftutil.Extra) error {
-	switch v := extra.Version(); v {
+	v, err := extra.ParseVersion()
+	if err != nil {
+		return err
+	}
+	switch v {
 	case dbftutil.ExtraV0:
 		// Resolve the authorization key and check against signers.
 		vals, sigs, err := extra.ECDSASigners(len(c.config.StandByValidators))
@@ -1992,8 +1999,12 @@ func (c *DBFT) verifyExtra(sealHashBytes []byte, extra dbftutil.Extra, parentNex
 			nextConsensus := dbftutil.GetNextConsensusHash(vals)
 
 			// Retrieve backup NextConsensus for multisignature scheme from parent's Extra.
+			pv, err := parentExtra.ParseVersion()
+			if err != nil {
+				return fmt.Errorf("parent: %w", err)
+			}
 			var expected common.Hash
-			switch pv := parentExtra.Version(); pv {
+			switch pv {
 			case dbftutil.ExtraV0:
 				expected = parentNextConsensus
 			case dbftutil.ExtraV1, dbftutil.ExtraV2:
@@ -2677,7 +2688,11 @@ func honestSealHash(header *types.Header) ([]byte, error) {
 		extra    = dbftutil.Extra(header.Extra)
 		sealHash []byte
 	)
-	switch v := extra.Version(); v {
+	v, err := extra.ParseVersion()
+	if err != nil {
+		return nil, err
+	}
+	switch v {
 	case dbftutil.ExtraV0:
 		sealHash = HonestSealHashV0(header).Bytes()
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:

@@ -84,6 +84,18 @@ func (e Extra) SignatureScheme() ExtraV1SignatureScheme {
 	return ExtraV1SignatureScheme(e[1])
 }
 
+// ParseVersion validates the minimum hashable prefix length of Extra and returns its version.
+func (e Extra) ParseVersion() (ExtraVersion, error) {
+	if len(e) < ExtraVersionLen {
+		return 0, fmt.Errorf("%w: got %d", ErrUnexpectedExtraLen, len(e))
+	}
+	v := e.Version()
+	if (v == ExtraV1 || v == ExtraV2) && len(e) < HashableExtraV1Len {
+		return 0, fmt.Errorf("%w: got %d", ErrUnexpectedExtraLen, len(e))
+	}
+	return v, nil
+}
+
 // ECDSASigners returns ECDSA multisignature signers and signatures from Extra depending
 // on the number of validators.
 func (e Extra) ECDSASigners(n int) ([]common.Address, [][]byte, error) {

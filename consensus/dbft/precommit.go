@@ -107,11 +107,11 @@ func decodeShares(data []byte) ([]*tpke.DecryptionShare, []*tpke.DecryptionShare
 
 	nCurr := binary.LittleEndian.Uint32(data[:4])
 	nPrev := binary.LittleEndian.Uint32(data[4:offset])
-	n := nCurr + nPrev
+	n := uint64(nCurr) + uint64(nPrev)
 	if n > maxDecryptionSharesPerBlock {
 		return nil, nil, fmt.Errorf("too many shares: got %d/%d, allowed %d at max", nCurr, nPrev, maxDecryptionSharesPerBlock)
 	}
-	expectedLen := offset + int(n*tpke.DecryptionShareSize)
+	expectedLen := offset + int(n)*tpke.DecryptionShareSize
 	if len(data) != expectedLen {
 		return nil, nil, fmt.Errorf("shares slise has invalid length: expected %d, got %d", expectedLen, len(data))
 	}
