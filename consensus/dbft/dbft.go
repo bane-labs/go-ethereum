@@ -117,8 +117,9 @@ var (
 	// turn of the signer.
 	errWrongDifficulty = errors.New("wrong difficulty")
 
-	// errInvalidTimestamp is returned if the timestamp of a block is lower than
-	// the previous block's timestamp + the minimum block period.
+	// errInvalidTimestamp is returned if a block's timestamp is earlier than its
+	// parent's timestamp, or not strictly greater than its parent's timestamp
+	// starting from the Amsterdam fork.
 	errInvalidTimestamp = errors.New("invalid timestamp")
 
 	// errUnauthorizedSigner is returned if a header is signed by a non-authorized entity.
@@ -949,7 +950,7 @@ func (c *DBFT) verifyPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction]
 			"proposed block number", dbftBlock.header.Number)
 		return false
 	}
-	if c.lastTimestamp > dbftBlock.header.Time {
+	if isInvalidTimestamp(c.chain.Config(), dbftBlock.header, c.lastTimestamp) {
 		log.Warn("proposed PreBlock has small timestamp",
 			"ts", dbftBlock.header.Time,
 			"last", c.lastTimestamp)
@@ -1004,7 +1005,7 @@ func (c *DBFT) verifyBlockCb(b dbft.Block[common.Hash, *types.Transaction]) bool
 				"proposed block number", dbftBlock.header.Number)
 			return false
 		}
-		if c.lastTimestamp > dbftBlock.header.Time {
+		if isInvalidTimestamp(c.chain.Config(), dbftBlock.header, c.lastTimestamp) {
 			log.Warn("proposed block has small timestamp",
 				"ts", dbftBlock.header.Time,
 				"last", c.lastTimestamp)
@@ -1876,7 +1877,7 @@ func (c *DBFT) verifyCascadingFields(chain consensus.ChainHeaderReader, header *
 	if parent == nil || parent.Number.Uint64() != number-1 || (isSealed && parent.Hash() != header.ParentHash) {
 		return consensus.ErrUnknownAncestor
 	}
-	if parent.Time > header.Time {
+	if isInvalidTimestamp(chain.Config(), header, parent.Time) {
 		return errInvalidTimestamp
 	}
 	// Verify that the gasUsed is <= gasLimit
@@ -1918,6 +1919,12 @@ func (c *DBFT) verifyCascadingFields(chain consensus.ChainHeaderReader, header *
 		return nil
 	}
 	return c.verifySeal(header, parents, parent)
+}
+
+// isInvalidTimestamp reports whether header.Time violates the minimum ordering
+// against parentTime under cfg (strictly greater from Amsterdam onward).
+func isInvalidTimestamp(cfg *params.ChainConfig, header *types.Header, parentTime uint64) bool {
+	return header.Time < parentTime || (cfg.IsAmsterdam(header.Number, header.Time) && header.Time == parentTime)
 }
 
 // VerifyUncles implements consensus.Engine, always returning an error for any
@@ -2082,13 +2089,6 @@ func (c *DBFT) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 
 	// Mix digest is reserved for now, set to empty
 	header.MixDigest = common.Hash{}
-
-	// Ensure the timestamp has the correct delay
-	parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
-	if parent == nil {
-		return consensus.ErrUnknownAncestor
-	}
-	header.Time = uint64(time.Now().Unix())
 	return nil
 }
 

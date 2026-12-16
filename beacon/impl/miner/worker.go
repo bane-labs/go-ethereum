@@ -76,8 +76,7 @@ type worker struct {
 	syncing atomic.Bool // The indicator whether the node is still syncing.
 
 	// Mutex to prevent parallel fork request.
-	forkMu           sync.RWMutex
-	pendingPayloadID *engine.PayloadID
+	forkMu sync.RWMutex
 
 	// Blob management
 	blobCache *blobCache
@@ -215,25 +214,39 @@ func (w *worker) requestWork(timestamp uint64) {
 	}
 	start := time.Now()
 
+	// Wait before acquiring forkMu if the current second has not advanced past head.Time.
+	if head := w.chain.CurrentHeader(); timestamp <= head.Time {
+		timer := time.NewTimer(time.Until(time.Unix(int64(head.Time)+1, int64(10*time.Millisecond))))
+		select {
+		case <-timer.C:
+			timestamp = uint64(time.Now().Unix())
+		case <-w.ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
+
 	// Lock to ensure EL RW atomicity, no real reorg happens.
 	w.forkMu.Lock()
 	defer w.forkMu.Unlock()
 
-	// Trigger payload build through the fork choice request, or use the existed ID.
-	if w.pendingPayloadID == nil {
-		resp, err := w.sendForkChoice(w.chain.CurrentHeader(), timestamp, true)
-		if err != nil {
-			log.Error("Failed to prepare payload", "err", err)
-			return
-		}
-		if resp.PayloadID == nil {
-			log.Error("Missing payload ID")
-			return
-		}
-		w.pendingPayloadID = resp.PayloadID
+	// If a newer head arrived before we acquired forkMu, its ChainHeadEvent will trigger a fresh requestWork.
+	head := w.chain.CurrentHeader()
+	if timestamp <= head.Time {
+		return
 	}
-	payload, err := w.getPayload(w.pendingPayloadID)
-	w.pendingPayloadID = nil
+
+	// Trigger payload build through the fork choice request.
+	resp, err := w.sendForkChoice(head, timestamp, true)
+	if err != nil {
+		log.Error("Failed to prepare payload", "err", err)
+		return
+	}
+	if resp.PayloadID == nil {
+		log.Error("Missing payload ID")
+		return
+	}
+	payload, err := w.getPayload(resp.PayloadID)
 	if err != nil {
 		log.Error("Failed to fetch payload", "err", err)
 		return
@@ -389,16 +402,13 @@ func (w *worker) feedback(block *types.Block, reorgCheck bool) error {
 		}
 	}
 
-	// Send the latest head info to EL, and request a block proposal if mining.
-	resp, err := w.sendForkChoice(block.Header(), uint64(time.Now().Unix()), w.isMining())
+	// Send the latest head info to EL; ChainHeadEvent will trigger requestWork to build a new payload.
+	resp, err := w.sendForkChoice(block.Header(), block.Time(), false)
 	if err != nil {
 		return err
 	}
 	if resp.PayloadStatus.Status == engine.INVALID {
 		return fmt.Errorf("set head failed, status: %v", resp.PayloadStatus.Status)
-	}
-	if resp.PayloadID != nil {
-		w.pendingPayloadID = resp.PayloadID
 	}
 	return nil
 }
