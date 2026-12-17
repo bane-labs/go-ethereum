@@ -39,6 +39,9 @@ func decodeEnvelopeData(buf []byte) (envelopeData, error) {
 	if err != nil {
 		return envelopeData{}, fmt.Errorf("failed to decode TPKE cipher text: %w", err)
 	}
+	if err := key.Verify(); err != nil {
+		return envelopeData{}, fmt.Errorf("invalid TPKE cipher text commitment: %w", err)
+	}
 	round := binary.BigEndian.Uint32(buf[antimev.EncryptedDataPrefixLen:keyOffset])
 	if round == 0 {
 		return envelopeData{}, fmt.Errorf("invalid TPKE cipher text: invalid round %d", round)

@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -67,9 +66,9 @@ func newTestSynchronizer(chain []*types.Block, complete completeFn) *Synchronize
 				complete()
 				continue
 			}
-			metas := make([]common.Hash, len(newBlocks))
+			headers := make([]*types.Header, len(newBlocks))
 			for i := range len(newBlocks) {
-				metas[i] = newBlocks[i].Hash()
+				headers[i] = newBlocks[i].Header()
 			}
 			finalized := newBlocks[0]
 			latest := newBlocks[len(newBlocks)-1]
@@ -78,7 +77,7 @@ func newTestSynchronizer(chain []*types.Block, complete completeFn) *Synchronize
 			}
 			completed := len(newBlocks) < ExpectedHeadersNum
 			trustedHeader = finalized.Header()
-			if _, err := extend(metas, finalized, latest, completed); err != nil {
+			if _, err := extend(headers, finalized, latest, completed); err != nil {
 				shouldSync.Store(false)
 				complete()
 				continue

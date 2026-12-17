@@ -2,7 +2,6 @@ package synchronizer
 
 import (
 	"errors"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -34,13 +33,14 @@ type LightSyncFn func(extend BeaconExtendFn, complete func(), start chan *types.
 // BeaconExtendFn is a callback type for extending the trusted header chain with headers received from the network.
 // It will stop the synchronizer and try to start EL sync if there's a link between pending chains and the trusted chain,
 // or if a force signal is received.
-type BeaconExtendFn func(verifiedHeaderHashes []common.Hash, finalized *types.Block, latest *types.Block, complete bool) (linked bool, err error)
+type BeaconExtendFn func(verifiedHeaders []*types.Header, finalized *types.Block, latest *types.Block, complete bool) (linked bool, err error)
 
 // completeFn is a callback type for synchronizer is synced but still receiving notifications.
 type completeFn func(block *types.Block) error
 
 // Choice is a struct to keep track of pending trustful remote heads as potential sync targets.
 type Choice struct {
+	first     *types.Block // The earliest block in this pending chain (its parent hash is the map key).
 	finalized *types.Block // We suppose n-1 as the finalized block, as we've defined in block insertion.
 	latest    *types.Block // The latest received block, but may get reorged by the network.
 }
@@ -197,6 +197,7 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 	}
 	// Suppose the new block is finalized, if a reorg happen, then there will be another new chain.
 	s.pendingChains[block.ParentHash()] = Choice{
+		first:     block,
 		finalized: block,
 		latest:    block,
 	}
@@ -214,21 +215,39 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 
 // BeaconExtend tries to extend the trusted header chain with the untrusted but verified
 // headers received from the network, and returns the new latest trusted header.
-func (s *Synchronizer) BeaconExtend(verifiedHeaderHashes []common.Hash, finalized *types.Block, latest *types.Block, complete bool) (linked bool, err error) {
+func (s *Synchronizer) BeaconExtend(verifiedHeaders []*types.Header, finalized *types.Block, latest *types.Block, complete bool) (linked bool, err error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	if len(verifiedHeaderHashes) == 0 || verifiedHeaderHashes[0] != s.trustedHead.Hash() {
+	if len(verifiedHeaders) == 0 || verifiedHeaders[0].Hash() != s.trustedHead.Hash() {
 		return false, errExtendStartMismatch
 	}
-	// Try to connect pending chains.
+	headerByHash := make(map[common.Hash]*types.Header, len(verifiedHeaders))
+	for _, header := range verifiedHeaders {
+		headerByHash[header.Hash()] = header
+	}
+	// Try to connect pending chains after verifying the link against the matched verified header.
 	connected := false
 	for h, choice := range s.pendingChains {
-		if slices.Index(verifiedHeaderHashes, h) > -1 {
+		parentHeader, ok := headerByHash[h]
+		if !ok {
+			continue
+		}
+		if !s.lightVerify([]*types.Header{parentHeader, choice.first.Header()}) {
+			delete(s.pendingChains, h)
+			continue
+		}
+		if choice.latest.NumberU64() > choice.finalized.NumberU64() {
 			if choice.finalized.NumberU64() > finalized.NumberU64() {
 				finalized = choice.finalized
 				latest = choice.latest
 			}
+			delete(s.pendingChains, h)
+			connected = true
+		} else if h == latest.Hash() {
+			finalized = latest
+			latest = choice.latest
+			delete(s.pendingChains, h)
 			connected = true
 		}
 	}
@@ -277,53 +296,64 @@ func (s *Synchronizer) InitialSynced() bool {
 
 // merge connects pending chain choices when a latest block changes.
 func (s *Synchronizer) merge(key common.Hash) {
-	latestHash := s.pendingChains[key].latest.Hash()
-	for h, choice := range s.pendingChains {
-		// It's possible that this check hits several times, e.g. a reorg block.
-		if h == latestHash {
-			delete(s.pendingChains, h)
-			// Prevent any decreasing.
-			if choice.finalized.NumberU64() <= s.pendingChains[key].finalized.NumberU64() {
-				continue
-			}
-			if choice.latest.NumberU64() > choice.finalized.NumberU64() {
-				// If the choice has more than 1 blocks.
-				s.pendingChains[key] = Choice{
-					finalized: choice.finalized,
-					latest:    choice.latest,
-				}
-			} else {
-				// If the choice has only 1 block1.
-				s.pendingChains[key] = Choice{
-					finalized: s.pendingChains[key].latest,
-					latest:    choice.latest,
-				}
-			}
+	base, ok := s.pendingChains[key]
+	if !ok {
+		return
+	}
+	for {
+		latestHash := base.latest.Hash()
+		choice, ok := s.pendingChains[latestHash]
+		if !ok {
+			return
 		}
+		delete(s.pendingChains, latestHash)
+		if !s.lightVerify([]*types.Header{base.latest.Header(), choice.first.Header()}) {
+			return
+		}
+		// Prevent any decreasing.
+		if choice.finalized.NumberU64() <= base.finalized.NumberU64() {
+			return
+		}
+		if choice.latest.NumberU64() > choice.finalized.NumberU64() {
+			// If the choice has more than 1 blocks.
+			base.finalized = choice.finalized
+			base.latest = choice.latest
+		} else {
+			// If the choice has only 1 block.
+			base.finalized = base.latest
+			base.latest = choice.latest
+		}
+		s.pendingChains[key] = base
 	}
 }
 
 // finalize cleans the pending chain choices that are proved invalid,
 // and try to connect pending chains when the trust head changes.
 func (s *Synchronizer) finalize() {
+	for {
+		latestHash := s.latestHead.Hash()
+		choice, ok := s.pendingChains[latestHash]
+		if !ok {
+			break
+		}
+		delete(s.pendingChains, latestHash)
+		if !s.lightVerify([]*types.Header{s.latestHead.Header(), choice.first.Header()}) {
+			break
+		}
+		if choice.latest.NumberU64() > choice.finalized.NumberU64() {
+			// If the choice has more than 1 blocks.
+			s.trustedHead = choice.finalized
+			s.latestHead = choice.latest
+		} else {
+			// If the choice has only 1 block.
+			s.trustedHead = s.latestHead
+			s.latestHead = choice.latest
+		}
+	}
 	for h, choice := range s.pendingChains {
 		// If the pending chain's latest block is finalized.
 		if choice.latest.Number().Cmp(s.trustedHead.Number()) <= 0 {
 			delete(s.pendingChains, h)
-			continue
-		}
-		// If the pending chain's paren
-		if h == s.latestHead.Hash() {
-			delete(s.pendingChains, h)
-			if choice.latest.NumberU64() > choice.finalized.NumberU64() {
-				// If the choice has more than 1 blocks.
-				s.trustedHead = choice.finalized
-				s.latestHead = choice.latest
-			} else {
-				// If the choice has only 1 block.
-				s.trustedHead = s.latestHead
-				s.latestHead = choice.latest
-			}
 		}
 	}
 	rawdb.WriteBeaconSyncTrustedHead(s.db, s.trustedHead)
