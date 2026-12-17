@@ -87,6 +87,15 @@ func (b *simBlock) UnmarshalJSON(input []byte) error {
 		if err := json.Unmarshal(dec.BlockOverrides, &res.BlockOverrides); err != nil {
 			return err
 		}
+		// JSON decoding accepts null withdrawal entries as nil pointers, which
+		// execution would dereference. The schema only allows withdrawal objects.
+		if res.BlockOverrides != nil && res.BlockOverrides.Withdrawals != nil {
+			for i, w := range *res.BlockOverrides.Withdrawals {
+				if w == nil {
+					return fmt.Errorf("block override withdrawals[%d] is null", i)
+				}
+			}
+		}
 	}
 	if dec.StateOverrides != nil {
 		overrides := make(override.StateOverride, len(dec.StateOverrides))
@@ -553,8 +562,17 @@ func (sim *simulator) sanitizeCall(call *TransactionArgs, state vm.StateDB, head
 		// so the whole gas limit is reserved in the execution dimension too.
 		remaining = min(remaining, header.GasLimit-gp.CumulativeExecution())
 	}
+	// EIP-7825 caps the gas limit of a transaction from Osaka until Amsterdam.
+	// In strict mode a call above the cap can not be included in a block.
+	capped := sim.validate && !amsterdam && sim.chainConfig.IsOsaka(header.Number, header.Time)
 	if call.Gas == nil {
-		call.Gas = (*hexutil.Uint64)(&remaining)
+		gas := remaining
+		if capped {
+			gas = min(gas, params.MaxTxGas)
+		}
+		call.Gas = (*hexutil.Uint64)(&gas)
+	} else if capped && uint64(*call.Gas) > params.MaxTxGas {
+		return false, txValidationError(fmt.Errorf("%w (cap: %d, tx: %d)", core.ErrGasLimitTooHigh, params.MaxTxGas, uint64(*call.Gas)))
 	}
 	if remaining < uint64(*call.Gas) {
 		return false, &blockGasLimitReachedError{fmt.Sprintf("block gas limit reached: remaining: %d, required: %d", remaining, *call.Gas)}

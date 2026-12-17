@@ -577,6 +577,71 @@ func TestTraceCallExecutionGasCapAmsterdam(t *testing.T) {
 	}
 }
 
+// TestTraceCallForkOpNames checks that the struct logger names opcodes from the
+// opcode set of the block's fork.
+func TestTraceCallForkOpNames(t *testing.T) {
+	t.Parallel()
+
+	var (
+		accounts = newAccounts(1)
+		contract = common.HexToAddress("0x000000000000000000000000000000000000c0de")
+		code     = []byte{byte(vm.DIFFICULTY), byte(vm.POP), byte(vm.PUSH0)}
+	)
+	for _, tc := range []struct {
+		name       string
+		config     *params.ChainConfig
+		difficulty *big.Int
+		want       []tracedOpcodeLog
+	}{
+		{
+			name:   "london",
+			config: params.TestChainConfig,
+			want: []tracedOpcodeLog{
+				{Op: "DIFFICULTY"},
+				{Op: "POP"},
+				{Op: "opcode 0x5f not defined", Error: "invalid opcode: PUSH0"},
+			},
+		},
+		{
+			name:       "osaka",
+			config:     params.MergedTestChainConfig,
+			difficulty: common.Big0,
+			want:       []tracedOpcodeLog{{Op: "PREVRANDAO"}, {Op: "POP"}, {Op: "PUSH0"}, {Op: "STOP"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			genesis := &core.Genesis{
+				Config:     tc.config,
+				Difficulty: tc.difficulty,
+				Alloc: types.GenesisAlloc{
+					accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+					contract:         {Code: code},
+				},
+			}
+			backend := newTestBackend(t, 0, genesis, nil)
+			defer backend.teardown()
+
+			latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+			result, err := NewAPI(backend).TraceCall(context.Background(), ethapi.TransactionArgs{From: &accounts[0].addr, To: &contract}, &latest, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var have tracedOpcodeResult
+			if err := json.Unmarshal(result.(json.RawMessage), &have); err != nil {
+				t.Fatalf("failed to unmarshal result: %v", err)
+			}
+			if len(have.StructLogs) != len(tc.want) {
+				t.Fatalf("have %d steps, want %d: %s", len(have.StructLogs), len(tc.want), result)
+			}
+			for i, want := range tc.want {
+				if have.StructLogs[i].Op != want.Op || have.StructLogs[i].Error != want.Error {
+					t.Errorf("step %d: have op %q error %q, want op %q error %q", i, have.StructLogs[i].Op, have.StructLogs[i].Error, want.Op, want.Error)
+				}
+			}
+		})
+	}
+}
+
 // TestTraceTransactionGasDimensionsAmsterdam checks that after Amsterdam
 // (EIP-8037) the struct logger reports the transaction's block gas
 // contributions and refund. The second transaction's calldata floor binds the
@@ -1572,7 +1637,7 @@ func TestTraceBlockWithBasefee(t *testing.T) {
 		// Trace head block
 		{
 			blockNumber: rpc.BlockNumber(genBlocks),
-			want:        fmt.Sprintf(`[{"txHash":"%#x","result":{"gas":21002,"failed":false,"returnValue":"0x","structLogs":[{"pc":0,"op":"BASEFEE","gas":84000,"gasCost":2,"depth":1,"stack":[]},{"pc":1,"op":"STOP","gas":83998,"gasCost":0,"depth":1,"stack":["%#x"]}]}}]`, txHash, baseFee),
+			want:        fmt.Sprintf(`[{"txHash":"%#x","result":{"gas":15002,"failed":false,"returnValue":"0x","structLogs":[{"pc":0,"op":"BASEFEE","gas":90000,"gasCost":2,"depth":1,"stack":[]},{"pc":1,"op":"STOP","gas":89998,"gasCost":0,"depth":1,"stack":["%#x"]}],"regularGasUsed":15002,"stateGasUsed":0,"gasRefund":0}}]`, txHash, baseFee),
 		},
 	}
 	for i, tc := range testSuite {

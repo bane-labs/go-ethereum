@@ -764,7 +764,7 @@ func TestEstimateGas(t *testing.T) {
 			Alloc: types.GenesisAlloc{
 				accounts[0].addr: {Balance: big.NewInt(params.Ether)},
 				accounts[1].addr: {Balance: big.NewInt(params.Ether)},
-				accounts[2].addr: {Balance: big.NewInt(params.Ether), Code: append(types.DelegationPrefix, accounts[3].addr.Bytes()...)},
+				accounts[2].addr: {Balance: big.NewInt(params.Ether), Code: append(types.EIP7702DelegationPrefix, accounts[3].addr.Bytes()...)},
 			},
 		}
 		genBlocks      = 10
@@ -3028,6 +3028,19 @@ func TestSimulateV1WithdrawalsByFork(t *testing.T) {
 	})
 }
 
+// TestSimulateV1NullWithdrawal checks that a null withdrawal entry in a block
+// override is rejected while decoding the request. JSON decodes null entries as
+// nil pointers, which execution would dereference.
+func TestSimulateV1NullWithdrawal(t *testing.T) {
+	t.Parallel()
+
+	var block simBlock
+	raw := []byte(`{"blockOverrides":{"withdrawals":[null]},"calls":[]}`)
+	if err := json.Unmarshal(raw, &block); err == nil {
+		t.Fatal("expected a decoding error for a null withdrawal entry")
+	}
+}
+
 func TestSimulateV1DifficultyOverride(t *testing.T) {
 	t.Parallel()
 
@@ -4775,6 +4788,164 @@ func TestSimulateGasLimitAmsterdam(t *testing.T) {
 	}
 }
 
+func TestSimulateGasLimitCapOsaka(t *testing.T) {
+	t.Parallel()
+
+	const gasLimit = 30_000_000 // Block gas limit, above params.MaxTxGas
+	var (
+		accounts  = newAccounts(1)
+		atCap     = hexutil.Uint64(params.MaxTxGas)
+		aboveCap  = hexutil.Uint64(params.MaxTxGas + 1)
+		lowLimit  = hexutil.Uint64(1_000_000)
+		osaka     = *params.MergedTestChainConfig
+		prague    = *params.MergedTestChainConfig
+		amsterdam = *params.MergedTestChainConfig
+	)
+	prague.OsakaTime = nil
+	amsterdam.AmsterdamTime = new(uint64)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+
+	simulate := func(config *params.ChainConfig, validate bool, budget uint64, block simBlock) ([]*simBlockResult, error) {
+		backend := newTestBackend(t, 0, &core.Genesis{
+			Config:     config,
+			Difficulty: common.Big0,
+			GasLimit:   gasLimit,
+			Alloc: types.GenesisAlloc{
+				accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			},
+		}, beacon.New(ethash.NewFaker()), nil)
+		state, base, err := backend.StateAndHeaderByNumberOrHash(context.Background(), latest)
+		if err != nil {
+			t.Fatalf("failed to retrieve state: %v", err)
+		}
+		sim := &simulator{
+			b:           backend,
+			state:       state,
+			base:        base,
+			chainConfig: backend.ChainConfig(),
+			budget:      newGasBudget(budget),
+			validate:    validate,
+		}
+		return sim.execute(context.Background(), []simBlock{block})
+	}
+	newArgs := func(gas *hexutil.Uint64) TransactionArgs {
+		return TransactionArgs{
+			From:         &accounts[0].addr,
+			To:           &accounts[0].addr,
+			Gas:          gas,
+			MaxFeePerGas: (*hexutil.Big)(big.NewInt(params.GWei)),
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		config    *params.ChainConfig
+		validate  bool
+		budget    uint64
+		overrides *override.BlockOverrides
+		calls     []TransactionArgs
+		wantGas   []uint64
+		wantErr   bool
+	}{
+		{
+			name:     "strict default gas is capped",
+			validate: true,
+			budget:   50_000_000,
+			calls:    []TransactionArgs{newArgs(nil)},
+			wantGas:  []uint64{params.MaxTxGas},
+		},
+		{
+			name:      "strict default gas is the gas left when below the cap",
+			validate:  true,
+			budget:    50_000_000,
+			overrides: &override.BlockOverrides{GasLimit: &lowLimit},
+			calls:     []TransactionArgs{newArgs(nil), newArgs(nil)},
+			wantGas:   []uint64{uint64(lowLimit), uint64(lowLimit) - params.TxGas},
+		},
+		{
+			name:     "strict gas at the cap",
+			validate: true,
+			budget:   50_000_000,
+			calls:    []TransactionArgs{newArgs(&atCap)},
+			wantGas:  []uint64{params.MaxTxGas},
+		},
+		{
+			name:     "strict gas above the cap",
+			validate: true,
+			budget:   50_000_000,
+			calls:    []TransactionArgs{newArgs(&aboveCap)},
+			wantErr:  true,
+		},
+		{
+			// The gas budget must not lower the gas below the cap before the check.
+			name:     "strict gas above the cap and the budget",
+			validate: true,
+			budget:   params.MaxTxGas,
+			calls:    []TransactionArgs{newArgs(&aboveCap)},
+			wantErr:  true,
+		},
+		{
+			name:     "strict gas above the cap before Osaka",
+			config:   &prague,
+			validate: true,
+			budget:   50_000_000,
+			calls:    []TransactionArgs{newArgs(&aboveCap), newArgs(nil)},
+			wantGas:  []uint64{params.MaxTxGas + 1, gasLimit - params.TxGas},
+		},
+		{
+			name:     "strict gas above the cap after Amsterdam",
+			config:   &amsterdam,
+			validate: true,
+			budget:   50_000_000,
+			calls:    []TransactionArgs{newArgs(&aboveCap)},
+			wantGas:  []uint64{params.MaxTxGas + 1},
+		},
+		{
+			name:    "non-strict default gas",
+			budget:  50_000_000,
+			calls:   []TransactionArgs{newArgs(nil)},
+			wantGas: []uint64{gasLimit},
+		},
+		{
+			name:    "non-strict gas above the cap",
+			budget:  50_000_000,
+			calls:   []TransactionArgs{newArgs(&aboveCap)},
+			wantGas: []uint64{params.MaxTxGas + 1},
+		},
+	} {
+		config := tc.config
+		if config == nil {
+			config = &osaka
+		}
+		results, err := simulate(config, tc.validate, tc.budget, simBlock{BlockOverrides: tc.overrides, Calls: tc.calls})
+		if tc.wantErr {
+			var txErr *invalidTxError
+			if !errors.As(err, &txErr) || !strings.Contains(err.Error(), core.ErrGasLimitTooHigh.Error()) {
+				t.Errorf("%s: want gas limit too high error, have %v", tc.name, err)
+			} else if txErr.ErrorCode() != ErrCodeInvalidParams {
+				t.Errorf("%s: want error code %d, have %d", tc.name, ErrCodeInvalidParams, txErr.ErrorCode())
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: unexpected error: %v", tc.name, err)
+			continue
+		}
+		txs := results[0].Block.Transactions()
+		if len(txs) != len(tc.wantGas) {
+			t.Errorf("%s: want %d transactions, have %d", tc.name, len(tc.wantGas), len(txs))
+			continue
+		}
+		for i, tx := range txs {
+			if results[0].Calls[i].Status != hexutil.Uint64(types.ReceiptStatusSuccessful) {
+				t.Errorf("%s: call %d failed: %v", tc.name, i, results[0].Calls[i].Error)
+			}
+			if tx.Gas() != tc.wantGas[i] {
+				t.Errorf("%s: call %d: want gas %d, have %d", tc.name, i, tc.wantGas[i], tx.Gas())
+			}
+		}
+	}
+}
+
 func TestEstimateGasWithMovePrecompile(t *testing.T) {
 	t.Parallel()
 	// Initialize test accounts
@@ -5219,7 +5390,7 @@ func TestCreateAccessListAuthorizationGas(t *testing.T) {
 		for _, acc := range accounts[1:] {
 			alloc[acc.addr] = types.Account{
 				Balance: big.NewInt(params.Ether),
-				Code:    types.AddressToDelegation(common.Address{0xbb}),
+				Code:    types.AddressToEIP7702Delegation(common.Address{0xbb}),
 			}
 		}
 		config := *params.MergedTestChainConfig
