@@ -43,6 +43,7 @@ library Errors {
 
     // KeyManagement Errors
     error InvalidMessageKey();
+    error InvalidPQKemKey();
     error InvalidRoundNumber();
     error NotShareMember();
     error PeriodNotStarted();
