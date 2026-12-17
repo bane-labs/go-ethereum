@@ -1230,7 +1230,8 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 						snap = state.Snapshot()
 						gp   = gasPool.Snapshot()
 					)
-					state.SetTxContext(tx.Hash(), i, uint32(i+1))
+					txIdx := len(txx)
+					state.SetTxContext(tx.Hash(), txIdx, uint32(txIdx+1))
 					receipt, bal, err := core.ApplyTransaction(context.Background(), evm, gasPool, state, pre.header, tx)
 					if err != nil {
 						state.RevertToSnapshot(snap)
@@ -1302,7 +1303,8 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 				snap = state.Snapshot()
 				gp   = gasPool.Snapshot()
 			)
-			state.SetTxContext(decryptedTx.Hash(), i, uint32(i+1))
+			txIdx := len(txx)
+			state.SetTxContext(decryptedTx.Hash(), txIdx, uint32(txIdx+1))
 			receipt, bal, err := core.ApplyTransaction(context.Background(), evm, gasPool, state, pre.header, decryptedTx)
 			if err != nil {
 				state.RevertToSnapshot(snap)
