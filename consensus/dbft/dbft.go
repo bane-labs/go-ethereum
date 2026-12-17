@@ -518,9 +518,10 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 		// Not enough valid shares, waiting for more Commits to be collected.
 		return fmt.Errorf("failed to construct block witness: %w", err)
 	}
-	dbftBlock.header.Extra = append(dbftBlock.header.Extra, witness...) // Extra version isn't changed, validators addresses and signatures are added.
+	header := types.CopyHeader(dbftBlock.header)
+	header.Extra = append(header.Extra, witness...) // Extra version isn't changed, validators addresses and signatures are added.
 	state := dbftBlock.state.Copy()
-	block := types.NewBlockWithHeader(dbftBlock.header).WithBody(types.Body{Transactions: dbftBlock.transactions, Uncles: nil, Withdrawals: dbftBlock.withdrawals})
+	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: dbftBlock.transactions, Uncles: nil, Withdrawals: dbftBlock.withdrawals})
 
 	// Attach the computed block access list so it gets persisted alongside the
 	// block. The validator has already verified the hash matches the header.
@@ -1197,6 +1198,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		var (
 			j                    int
 			txx                  = make([]*types.Transaction, 0)
+			blobGasUsed          uint64
 			envelopes            = make([]*antimev.EnvelopeInfo, len(pre.envelopesData))
 			signer               = types.MakeSigner(c.chain.Config(), pre.header.Number, pre.header.Time)
 			skipAccounts         = make(map[common.Address]bool) // Record accounts have failed transactions in reconstruction.
@@ -1214,24 +1216,33 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 					}
 					j++
 				}
-				// Use original Envelope transaction as-is.
-				if errs := c.staticPool.Add([]*types.Transaction{pre.transactions[i]}, false); errs[0] == nil {
+				// Use original Envelope or non-envelope transaction as-is.
+				// Legacy staticPool does not accept EIP-4844 blob transactions,
+				// matching verifyPreBlockCb.
+				tx := pre.transactions[i]
+				allowed := tx.Type() == types.BlobTxType
+				if !allowed {
+					errs := c.staticPool.Add([]*types.Transaction{tx}, false)
+					allowed = errs[0] == nil
+				}
+				if allowed {
 					var (
 						snap = state.Snapshot()
 						gp   = gasPool.Snapshot()
 					)
-					state.SetTxContext(pre.transactions[i].Hash(), i, uint32(i+1))
-					receipt, bal, err := core.ApplyTransaction(context.Background(), evm, gasPool, state, pre.header, pre.transactions[i])
+					state.SetTxContext(tx.Hash(), i, uint32(i+1))
+					receipt, bal, err := core.ApplyTransaction(context.Background(), evm, gasPool, state, pre.header, tx)
 					if err != nil {
 						state.RevertToSnapshot(snap)
 						gasPool.Set(gp)
 						// Drop following transactions from this account.
 						skipAccounts[sender] = true
 					} else {
-						txx = append(txx, pre.transactions[i])
+						txx = append(txx, tx)
 						receipts = append(receipts, receipt)
 						allLogs = append(allLogs, receipt.Logs...)
 						blockAccessList.Merge(bal)
+						blobGasUsed += receipt.BlobGasUsed
 					}
 				} else {
 					// Drop following transactions from this account.
@@ -1319,6 +1330,10 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		if requests != nil {
 			reqHash := types.CalcRequestsHash(requests)
 			pre.header.RequestsHash = &reqHash
+		}
+		if pre.header.BlobGasUsed != nil {
+			blobGas := blobGasUsed
+			pre.header.BlobGasUsed = &blobGas
 		}
 		// Finalize the block, applying any consensus engine specific extras (e.g. block rewards)
 		c.Finalize(c.chain, pre.header, state, &types.Body{Transactions: txx, Withdrawals: pre.withdrawals})
