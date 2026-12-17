@@ -276,7 +276,7 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 	// to deliver for not missing slot.
 	emptyParams := &generateParams{
 		timestamp:      args.Timestamp,
-		forceTime:      false,
+		forceTime:      true,
 		parentHash:     args.Parent,
 		coinbase:       args.FeeRecipient,
 		random:         args.Random,
@@ -305,7 +305,7 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 	// Fullfil the payload with transactions.
 	fullParams := &generateParams{
 		timestamp:      args.Timestamp,
-		forceTime:      false,
+		forceTime:      true,
 		parentHash:     args.Parent,
 		coinbase:       args.FeeRecipient,
 		random:         args.Random,
