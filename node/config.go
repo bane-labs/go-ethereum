@@ -35,8 +35,9 @@ import (
 const (
 	datadirPrivateKey             = "nodekey"            // Path within the datadir to the node's private key
 	datadirJWTKey                 = "jwtsecret"          // Path within the datadir to the node's jwt secret
-	datadirDefaultKeyStore        = "keystore"           // Path within the datadir to the keystore
-	datadirDefaultAntiMEVKeyStore = "antimev-keystore"   // Path within the datadir to the antimev keystore
+	datadirDefaultKeyStore          = "keystore"            // Path within the datadir to the keystore
+	datadirDefaultAntiMEVKeyStore   = "antimev-keystore"    // Path within the datadir to the legacy BLS antimev keystore
+	datadirDefaultPQAntiMEVKeyStore = "pq-antimev-keystore" // Path within the datadir to the post-quantum antimev keystore
 	datadirStaticNodes            = "static-nodes.json"  // Path within the datadir to the static node list
 	datadirTrustedNodes           = "trusted-nodes.json" // Path within the datadir to the trusted node list
 	datadirNodeDatabase           = "nodes"              // Path within the datadir to store the node infos
@@ -84,6 +85,11 @@ type Config struct {
 	// If AntiMEVKeyStorePath is empty, the default location is DataDir with default file
 	// name.
 	AntiMEVKeyStorePath string `toml:",omitempty"`
+
+	// PQAntiMEVKeyStorePath is the file path for the standalone post-quantum
+	// ML-KEM-768 keystore. Stored separately from AntiMEVKeyStorePath so legacy
+	// BLS keystore files can be deleted cleanly after NeoXPQAMEV migration.
+	PQAntiMEVKeyStorePath string `toml:",omitempty"`
 
 	// ExternalSigner specifies an external URI for a clef-type signer.
 	ExternalSigner string `toml:",omitempty"`
@@ -539,6 +545,27 @@ func (c *Config) GetAntiMEVKeyStorePath() (string, error) {
 		}
 	case c.AntiMEVKeyStorePath != "":
 		keydir, err = filepath.Abs(c.AntiMEVKeyStorePath)
+	}
+	return keydir, err
+}
+
+// GetPQAntiMEVKeyStorePath determines the file path for post-quantum anti-MEV keystore persistence.
+func (c *Config) GetPQAntiMEVKeyStorePath() (string, error) {
+	var (
+		keydir string
+		err    error
+	)
+	switch {
+	case filepath.IsAbs(c.PQAntiMEVKeyStorePath):
+		keydir = c.PQAntiMEVKeyStorePath
+	case c.DataDir != "":
+		if c.PQAntiMEVKeyStorePath == "" {
+			keydir = filepath.Join(c.DataDir, datadirDefaultPQAntiMEVKeyStore)
+		} else {
+			keydir, err = filepath.Abs(c.PQAntiMEVKeyStorePath)
+		}
+	case c.PQAntiMEVKeyStorePath != "":
+		keydir, err = filepath.Abs(c.PQAntiMEVKeyStorePath)
 	}
 	return keydir, err
 }
