@@ -183,3 +183,55 @@ func TestMPCitHVE_SurvivesSingleRepGrinding(t *testing.T) {
 		t.Fatalf("unexpected result: rejected=%v recovered=%q", rejected, recovered)
 	}
 }
+
+func TestMPCitHVE_SingleAndFourCommittees(t *testing.T) {
+	for _, n := range []int{1, 4} {
+		threshold, err := ThresholdForSize(n)
+		if err != nil {
+			t.Fatalf("ThresholdForSize(%d): %v", n, err)
+		}
+		sks := make([]*mlkem768.PrivateKey, n)
+		pubs := make([]NodePublicKey, n)
+		for i := 0; i < n; i++ {
+			var seed [MasterSeedSize]byte
+			seed[0] = byte(100 + n*10 + i)
+			pk, sk := DeriveKeypair(seed)
+			sks[i] = sk
+			pubs[i] = NodePublicKey{ID: i + 1, KEMPK: PackPublicKey(pk)}
+		}
+		committee, err := NewCommitteePublicKey(threshold, pubs)
+		if err != nil {
+			t.Fatalf("NewCommitteePublicKey(%d,%d): %v", threshold, n, err)
+		}
+		txCtx := sampleContext()
+		plaintext := []byte("privnet committee test")
+		env, err := EncryptVerifiable(committee, txCtx, plaintext)
+		if err != nil {
+			t.Fatalf("n=%d EncryptVerifiable: %v", n, err)
+		}
+		raw, err := env.MarshalBinary()
+		if err != nil {
+			t.Fatalf("n=%d MarshalBinary: %v", n, err)
+		}
+		decoded, err := UnmarshalVerifiableEnvelope(raw, threshold, n)
+		if err != nil {
+			t.Fatalf("n=%d UnmarshalVerifiableEnvelope: %v", n, err)
+		}
+		cache, err := VerifyEnvelopeProof(committee, txCtx, decoded)
+		if err != nil {
+			t.Fatalf("n=%d VerifyEnvelopeProof: %v", n, err)
+		}
+		shares := make([]VerifiableDecryptionShare, 0, threshold)
+		for i := 0; i < threshold; i++ {
+			ds, err := PartialDecryptVerifiable(sks[i], i+1, committee, decoded)
+			if err != nil {
+				t.Fatalf("n=%d PartialDecryptVerifiable: %v", n, err)
+			}
+			shares = append(shares, *ds)
+		}
+		recovered, rejected, err := AggregateDecryptWithCache(committee, txCtx, decoded, cache, shares)
+		if err != nil || len(rejected) != 0 || string(recovered) != string(plaintext) {
+			t.Fatalf("n=%d AggregateDecryptWithCache failed: err=%v rejected=%v got=%q", n, err, rejected, recovered)
+		}
+	}
+}

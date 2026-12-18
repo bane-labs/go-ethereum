@@ -2,15 +2,23 @@ package antimev
 
 import (
 	"bytes"
+	"context"
+	"encoding/hex"
+	"fmt"
 	"math/big"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/systemcontracts"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto/pqtpke"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -178,4 +186,210 @@ func TestPQEnvelopeEndToEndAndSidecarPool(t *testing.T) {
 	_, ok := pool.Get(verifiedHash)
 	require.False(t, ok)
 	require.Equal(t, 0, pool.Len())
+}
+
+const regeneratePQ = false
+
+// TestInitPQKeyStores generates standalone PQ keystores (pq-antimev-keystore)
+// for single, four, and seven privnets, sharing the same ML-KEM-768 keypair per
+// node index across networks just like the Ethereum keystore files.
+func TestInitPQKeyStores(t *testing.T) {
+	if !regeneratePQ {
+		return
+	}
+	sizes := []int{1, 4, 7}
+	folders := []string{"single", "four", "seven"}
+
+	// Generate node0..node7 into seven first so nodeK shares the same PQ keypair across privnets.
+	for j := 0; j <= 7; j++ {
+		dst := filepath.Join("..", "privnet", "seven", fmt.Sprintf("node%d", j), "pq-antimev-keystore")
+		ks := NewPQKeyStore(dst)
+		require.NoError(t, ks.Init(accounts[j].pwd))
+		require.NoError(t, ks.Persist())
+	}
+	for i, folder := range folders {
+		if folder == "seven" {
+			continue
+		}
+		for j := 0; j <= sizes[i]; j++ {
+			src := filepath.Join("..", "privnet", "seven", fmt.Sprintf("node%d", j), "pq-antimev-keystore")
+			dst := filepath.Join("..", "privnet", folder, fmt.Sprintf("node%d", j), "pq-antimev-keystore")
+			raw, err := os.ReadFile(src)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(dst, raw, 0600))
+		}
+	}
+}
+
+// TestGeneratePQEncryptedTx generates, verifies, decrypt-checks, and optionally
+// submits a V2 PQ Envelope transaction (eth_uploadPQEnvelope + eth_sendRawTransaction)
+// against a running privnet (single, four, or seven).
+func TestGeneratePQEncryptedTx(t *testing.T) {
+	const (
+		skip    = true
+		send    = false
+		network = "seven" // "single", "four", or "seven"
+		rpcURL  = "http://localhost:8562"
+		// offlineEpoch is used only when send == false; when send == true, the
+		// active (or pending) round is fetched live from eth_pqCommittee.
+		offlineEpoch = uint32(3)
+	)
+	if skip {
+		t.Skip()
+	}
+
+	netParams := map[string]struct {
+		size    int
+		chainID int64
+	}{
+		"single": {size: 1, chainID: 2312051126},
+		"four":   {size: 4, chainID: 2312051114},
+		"seven":  {size: 7, chainID: magic},
+	}
+	np, ok := netParams[network]
+	require.True(t, ok, "unsupported privnet %q", network)
+
+	// Unlock node0 (watch-only CN) Ethereum account to sign inner tx, upload auth, and outer V2 Envelope.
+	ks := keystore.NewKeyStore(filepath.Join("..", "privnet", network, "node0", "keystore"), keystore.StandardScryptN, keystore.StandardScryptP)
+	acc := ks.Accounts()[0]
+	require.NoError(t, ks.Unlock(acc, accounts[0].pwd))
+
+	var (
+		ctx       = context.Background()
+		chainID   = big.NewInt(np.chainID)
+		nonce     = uint64(0)
+		gasPrice  = big.NewInt(400_0000_0000)
+		targetEp  = offlineEpoch
+		committee *pqtpke.CommitteePublicKey
+		pqKss     []*PQKeyStore
+		rpcClient *rpc.Client
+		ethClient *ethclient.Client
+	)
+
+	if send {
+		var err error
+		rpcClient, err = rpc.DialContext(ctx, rpcURL)
+		require.NoError(t, err)
+		defer rpcClient.Close()
+		ethClient = ethclient.NewClient(rpcClient)
+
+		chainID, err = ethClient.ChainID(ctx)
+		require.NoError(t, err)
+		nonce, err = ethClient.PendingNonceAt(ctx, acc.Address)
+		require.NoError(t, err)
+		gasPrice, err = ethClient.SuggestGasPrice(ctx)
+		require.NoError(t, err)
+
+		var info PQCommitteeInfo
+		require.NoError(t, rpcClient.CallContext(ctx, &info, "eth_pqCommittee"))
+		pubKeys := info.PubKeys
+		targetEp = info.CurrentRound
+		if info.UsePending && len(info.PendingPubKeys) > 0 {
+			pubKeys = info.PendingPubKeys
+			targetEp = info.PendingRound
+		}
+		bundle := make([]byte, 0, len(pubKeys)*pqtpke.KEMPublicKeySize)
+		for _, pk := range pubKeys {
+			bundle = append(bundle, pk...)
+		}
+		committee, err = PQCommitteeFromBundle(bundle)
+		require.NoError(t, err)
+		t.Logf("Fetched live PQ committee from %s: round=%d (usePending=%v) t=%d n=%d committeeID=%s",
+			rpcURL, targetEp, info.UsePending, committee.Threshold, committee.Total, info.CommitteeID.Hex())
+	} else {
+		pqKss = make([]*PQKeyStore, np.size)
+		bundle := make([]byte, 0, np.size*pqtpke.KEMPublicKeySize)
+		for i := range pqKss {
+			pqKss[i] = NewPQKeyStore(filepath.Join("..", "privnet", network, fmt.Sprintf("node%d", i+1), "pq-antimev-keystore"))
+			require.NoError(t, pqKss[i].Load(accounts[i+1].pwd))
+			pk, err := pqKss[i].PQKemPubKey()
+			require.NoError(t, err)
+			bundle = append(bundle, pk...)
+		}
+		var err error
+		committee, err = PQCommitteeFromBundle(bundle)
+		require.NoError(t, err)
+	}
+
+	// Build and sign inner transfer transaction (1 wei self-transfer).
+	to := acc.Address
+	innerTx, err := ks.SignTx(acc, types.NewTx(&types.LegacyTx{
+		To:       &to,
+		Nonce:    nonce,
+		GasPrice: gasPrice,
+		Gas:      21000,
+		Value:    big.NewInt(1),
+	}), chainID)
+	require.NoError(t, err)
+	rawInner, err := innerTx.MarshalBinary()
+	require.NoError(t, err)
+
+	// Encrypt inner tx with 168-bit ML-KEM-768 MPCitH-VE.
+	_, rawSidecar, sidecarHash, envelopeData, envCtx, err := PQEncryptTx(
+		committee, targetEp, uint32(innerTx.Gas()), acc.Address, nonce, rawInner,
+	)
+	require.NoError(t, err)
+
+	// Sign eth_uploadPQEnvelope pre-auth digest with node0's ECDSA key.
+	authSig, err := ks.SignHash(acc, PQUploadAuthDigest(targetEp, sidecarHash).Bytes())
+	require.NoError(t, err)
+	require.NoError(t, VerifyPQUploadAuthSig(acc.Address, targetEp, sidecarHash, authSig))
+
+	// Locally verify the 168-bit MPCitH-VE proof.
+	parsedEnv, cache, verifiedHash, err := PQVerifySidecar(committee, rawSidecar, envCtx)
+	require.NoError(t, err)
+	require.Equal(t, sidecarHash, verifiedHash)
+
+	t.Logf("network=%s epoch=%d nonce=%d sidecarBytes=%d sidecarHash=%s\nenvelopeData(76B)=0x%s\ninnerTxHash=%s",
+		network, targetEp, nonce, len(rawSidecar), sidecarHash.Hex(), hex.EncodeToString(envelopeData), innerTx.Hash().Hex())
+
+	// In offline mode, verify local threshold decryption using privnet PQ keystores.
+	if !send {
+		shares := make([]pqtpke.VerifiableDecryptionShare, 0, committee.Threshold)
+		for i := 0; i < committee.Threshold; i++ {
+			share, err := pqKss[i].PQDecryptShare(i+1, committee, parsedEnv)
+			require.NoError(t, err)
+			shares = append(shares, *share)
+		}
+		recovered, rejected, err := PQAggregateAndDecrypt(committee, parsedEnv, cache, envCtx, shares)
+		require.NoError(t, err)
+		require.Empty(t, rejected)
+		require.True(t, bytes.Equal(rawInner, recovered))
+	}
+
+	// Build and sign outer 76-byte V2 Envelope transaction targeting GovernanceRewardProxy.
+	govReward := systemcontracts.GovernanceRewardProxyHash
+	outerTx, err := ks.SignTx(acc, types.NewTx(&types.LegacyTx{
+		To:       &govReward,
+		Nonce:    nonce,
+		GasPrice: gasPrice,
+		Gas:      innerTx.Gas() + 35000,
+		Value:    big.NewInt(0),
+		Data:     envelopeData,
+	}), chainID)
+	require.NoError(t, err)
+	require.True(t, IsEnvelopeV2(outerTx))
+	t.Logf("outerEnvelopeTxHash=%s", outerTx.Hash().Hex())
+
+	if !send {
+		return
+	}
+
+	// Step 1: upload PQSidecar via eth_uploadPQEnvelope.
+	var uploadedHash common.Hash
+	require.NoError(t, rpcClient.CallContext(ctx, &uploadedHash, "eth_uploadPQEnvelope", UploadPQEnvelopeArgs{
+		Epoch:       targetEp,
+		GasLimit:    uint32(innerTx.Gas()),
+		InnerTxHash: innerTx.Hash(),
+		Sender:      acc.Address,
+		Nonce:       hexutil.Uint64(nonce),
+		AuthSig:     hexutil.Bytes(authSig),
+		Sidecar:     hexutil.Bytes(rawSidecar),
+	}))
+	require.Equal(t, sidecarHash, uploadedHash)
+	t.Logf("Uploaded PQSidecar to %s: %s", rpcURL, uploadedHash.Hex())
+
+	// Step 2: submit outer 76-byte V2 Envelope transaction via eth_sendRawTransaction.
+	require.NoError(t, ethClient.SendTransaction(ctx, outerTx))
+	t.Logf("Submitted V2 PQ Envelope tx %s (inner tx %s)", outerTx.Hash().Hex(), innerTx.Hash().Hex())
 }
