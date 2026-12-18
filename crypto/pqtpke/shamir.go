@@ -68,7 +68,7 @@ func gfDiv(a, b byte) byte {
 // SplitShamir splits secret into total shares with threshold t over GF(2^8).
 // Evaluation points are X = 1..total.
 func SplitShamir(secret []byte, threshold, total int) ([]Share, error) {
-	if threshold < 2 || total < threshold || total > 255 {
+	if threshold < 1 || total < threshold || total > 255 {
 		return nil, fmt.Errorf("invalid threshold parameters (%d, %d)", threshold, total)
 	}
 	if len(secret) == 0 {

@@ -213,7 +213,7 @@ func (e *VerifiableEnvelope) MarshalBinary() ([]byte, error) {
 
 // UnmarshalVerifiableEnvelope strictly decodes a canonical binary VerifiableEnvelope for a (threshold, total) committee.
 func UnmarshalVerifiableEnvelope(data []byte, threshold, total int) (*VerifiableEnvelope, error) {
-	if threshold < 2 || total < threshold || total > 255 {
+	if threshold < 1 || total < threshold || total > 255 {
 		return nil, fmt.Errorf("invalid committee parameters (%d, %d)", threshold, total)
 	}
 	const fixedHeader = 1 + 32 + 12 + 4

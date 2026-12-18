@@ -72,7 +72,7 @@ func ValidatePublicKey(raw []byte) error {
 // NewCommitteePublicKey validates and builds a CommitteePublicKey from node public keys.
 func NewCommitteePublicKey(threshold int, nodes []NodePublicKey) (*CommitteePublicKey, error) {
 	total := len(nodes)
-	if threshold < 2 || total < threshold || total > 255 {
+	if threshold < 1 || total < threshold || total > 255 {
 		return nil, fmt.Errorf("invalid threshold (%d, %d)", threshold, total)
 	}
 	sorted := make([]NodePublicKey, total)
@@ -128,7 +128,7 @@ func CommitteePublicKeyFromKEMBundle(threshold int, kemBundle []byte) (*Committe
 		return nil, fmt.Errorf("invalid KEM bundle length %d (must be positive multiple of %d)", len(kemBundle), mlkem768.PublicKeySize)
 	}
 	total := len(kemBundle) / mlkem768.PublicKeySize
-	if threshold < 2 || total < threshold || total > 255 {
+	if threshold < 1 || total < threshold || total > 255 {
 		return nil, fmt.Errorf("invalid threshold (%d, %d)", threshold, total)
 	}
 	nodes := make([]NodePublicKey, total)
@@ -148,7 +148,7 @@ func CommitteePublicKeyFromKEMBundle(threshold int, kemBundle []byte) (*Committe
 
 // ThresholdForSize returns the dBFT threshold t = n - (n-1)/3 matching KeyManagement.numberAndThreshold().
 func ThresholdForSize(n int) (int, error) {
-	if n < 2 || n > 255 {
+	if n < 1 || n > 255 {
 		return 0, errors.New("invalid consensus size")
 	}
 	return n - (n-1)/3, nil
