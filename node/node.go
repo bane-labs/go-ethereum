@@ -44,9 +44,10 @@ import (
 
 // Node is a container on which services can be registered.
 type Node struct {
-	config          *Config
-	accman          *accounts.Manager
-	antimevKeyStore *antimev.KeyStore
+	config            *Config
+	accman            *accounts.Manager
+	antimevKeyStore   *antimev.KeyStore
+	pqAntiMEVKeyStore *antimev.PQKeyStore
 
 	log           log.Logger
 	keyDir        string        // key store directory
@@ -138,6 +139,13 @@ func New(conf *Config) (*Node, error) {
 		return nil, err
 	}
 	node.antimevKeyStore = antimev.NewKeyStore(antimevKeyDir)
+
+	// Create an empty standalone post-quantum anti-MEV keystore with only file path.
+	pqAntiMEVKeyPath, err := conf.GetPQAntiMEVKeyStorePath()
+	if err != nil {
+		return nil, err
+	}
+	node.pqAntiMEVKeyStore = antimev.NewPQKeyStore(pqAntiMEVKeyPath)
 
 	// Initialize the p2p server. This creates the node key and discovery databases.
 	node.server.Config.PrivateKey = node.config.NodeKey()
@@ -681,6 +689,10 @@ func (n *Node) AccountManager() *accounts.Manager {
 
 func (n *Node) AntiMEVKeyStore() *antimev.KeyStore {
 	return n.antimevKeyStore
+}
+
+func (n *Node) PQAntiMEVKeyStore() *antimev.PQKeyStore {
+	return n.pqAntiMEVKeyStore
 }
 
 // IPCEndpoint retrieves the current IPC endpoint used by the protocol stack.

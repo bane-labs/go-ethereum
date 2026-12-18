@@ -657,12 +657,22 @@ var (
 	// Anti-MEV settings.
 	AntiMEVKeyStoreFlag = &cli.PathFlag{
 		Name:     "antimev.keystore",
-		Usage:    "Path to anti-MEV keystore",
+		Usage:    "Path to legacy BLS anti-MEV keystore",
 		Category: flags.AntiMEVCategory,
 	}
 	AntiMEVPasswordFlag = &cli.PathFlag{
 		Name:     "antimev.password",
-		Usage:    "Password file to unlock anti-MEV keystore",
+		Usage:    "Password file to unlock legacy BLS anti-MEV keystore",
+		Category: flags.AntiMEVCategory,
+	}
+	PQAntiMEVKeyStoreFlag = &cli.PathFlag{
+		Name:     "antimev.pqkeystore",
+		Usage:    "Path to standalone post-quantum ML-KEM-768 anti-MEV keystore",
+		Category: flags.AntiMEVCategory,
+	}
+	PQAntiMEVPasswordFlag = &cli.PathFlag{
+		Name:     "antimev.pqpassword",
+		Usage:    "Password file to unlock post-quantum anti-MEV keystore",
 		Category: flags.AntiMEVCategory,
 	}
 	AntiMEVEnforceECDSABlockSignatureSchemeFlag = &cli.BoolFlag{
@@ -1631,6 +1641,12 @@ func MakeAntiMEVPasswordList(ctx *cli.Context) []string {
 	return makePasswordList(ctx, AntiMEVPasswordFlag.Name)
 }
 
+// MakePQAntiMEVPasswordList reads password lines from the file specified by the global
+// --antimev.pqpassword flag.
+func MakePQAntiMEVPasswordList(ctx *cli.Context) []string {
+	return makePasswordList(ctx, PQAntiMEVPasswordFlag.Name)
+}
+
 // makePasswordList executes the reading passwords operation
 func makePasswordList(ctx *cli.Context, passwordFlag string) []string {
 	path := ctx.Path(passwordFlag)
@@ -1725,6 +1741,9 @@ func SetNodeConfig(ctx *cli.Context, cfg *node.Config) {
 	}
 	if ctx.IsSet(AntiMEVKeyStoreFlag.Name) {
 		cfg.AntiMEVKeyStorePath = ctx.String(AntiMEVKeyStoreFlag.Name)
+	}
+	if ctx.IsSet(PQAntiMEVKeyStoreFlag.Name) {
+		cfg.PQAntiMEVKeyStorePath = ctx.String(PQAntiMEVKeyStoreFlag.Name)
 	}
 	if ctx.IsSet(DeveloperFlag.Name) {
 		cfg.UseLightweightKDF = ctx.Bool(DeveloperFlag.Name)

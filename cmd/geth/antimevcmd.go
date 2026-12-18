@@ -134,6 +134,50 @@ networks, but it is a bad idea to reset an in-use one when everything runs
 correctly.
 `,
 			},
+			{
+				Name:   "pq-init",
+				Usage:  "Create a new standalone post-quantum ML-KEM-768 antimev keystore",
+				Action: antimevPQInit,
+				Flags: []cli.Flag{
+					utils.PQAntiMEVKeyStoreFlag,
+					utils.PQAntiMEVPasswordFlag,
+				},
+				Description: `
+	geth antimev pq-init
+
+Creates a standalone post-quantum ML-KEM-768 keystore (<DATADIR>/pq-antimev-keystore)
+independent of the legacy BLS antimev keystore and account addresses, and prints the
+1,184-byte ML-KEM-768 public key and its keccak256 hash.
+`,
+			},
+			{
+				Name:   "pq-status",
+				Usage:  "Print status of existing post-quantum antimev keystore",
+				Action: antimevPQStatus,
+				Flags: []cli.Flag{
+					utils.PQAntiMEVKeyStoreFlag,
+					utils.PQAntiMEVPasswordFlag,
+				},
+				Description: `
+Print the keccak256 key hash and 1,184-byte ML-KEM-768 public key stored in the
+standalone post-quantum antimev keystore.
+`,
+			},
+			{
+				Name:   "pq-update",
+				Usage:  "Update password of an existing post-quantum antimev keystore",
+				Action: antimevPQUpdate,
+				Flags: []cli.Flag{
+					utils.PQAntiMEVKeyStoreFlag,
+					utils.PQAntiMEVPasswordFlag,
+				},
+				Description: `
+	geth antimev pq-update
+
+Re-encrypts the standalone post-quantum antimev keystore with a new passphrase
+while preserving the ML-KEM-768 keypair.
+`,
+			},
 		},
 	}
 )
@@ -266,6 +310,94 @@ func antimevReset(ctx *cli.Context) error {
 		if err := ks.Persist(); err != nil {
 			utils.Fatalf("Could not reset the keystore: %v", err)
 		}
+	}
+	return nil
+}
+
+func makePQAntimevKeystore(ctx *cli.Context) *antimev.PQKeyStore {
+	cfg := loadBaseConfig(ctx)
+	path, err := cfg.Node.GetPQAntiMEVKeyStorePath()
+	if err != nil {
+		utils.Fatalf("Failed to get the PQ keystore path: %v", err)
+	}
+	return antimev.NewPQKeyStore(path)
+}
+
+func unlockPQKeyStore(ks *antimev.PQKeyStore, passwords []string) error {
+	var err error
+	for trials := 0; trials < 3; trials++ {
+		p := fmt.Sprintf("Unlocking PQ antimev keystore | Attempt %d/%d", trials+1, 3)
+		password := utils.GetPassPhraseWithList(p, false, 0, passwords)
+		err = ks.Load(password)
+		if err == nil {
+			keyHash, _ := ks.PQKemPubKeyHash()
+			log.Info("Unlocked PQ antimev keystore", "pubkeyHash", keyHash.Hex())
+			return nil
+		}
+		if err != antimev.ErrKeystoreDecryption {
+			break
+		}
+	}
+	utils.Fatalf("Failed to unlock PQ antimev keystore (%v)", err)
+	return nil
+}
+
+func antimevPQInit(ctx *cli.Context) error {
+	ks := makePQAntimevKeystore(ctx)
+	password := utils.GetPassPhraseWithList("Your new PQ keystore is locked with a password. Please give a password. Do not forget this password.", true, 0, utils.MakePQAntiMEVPasswordList(ctx))
+	if err := ks.Init(password); err != nil {
+		utils.Fatalf("Failed to init PQ antimev keystore: %v", err)
+	}
+	if err := ks.Persist(); err != nil {
+		utils.Fatalf("Failed to persist PQ antimev keystore: %v", err)
+	}
+	pk, err := ks.PQKemPubKey()
+	if err != nil {
+		utils.Fatalf("Failed to export ML-KEM-768 public key: %v", err)
+	}
+	keyHash, err := ks.PQKemPubKeyHash()
+	if err != nil {
+		utils.Fatalf("Failed to compute ML-KEM-768 public key hash: %v", err)
+	}
+	path, err := ks.Path()
+	if err != nil {
+		utils.Fatalf("Failed to get PQ antimev keystore path: %v", err)
+	}
+	fmt.Printf("\nYour new post-quantum antimev keystore was generated\n\n")
+	fmt.Printf("ML-KEM-768 key hash (keccak256):     %s\n", keyHash.Hex())
+	fmt.Printf("ML-KEM-768 public key (%d bytes): %s\n", len(pk), hex.EncodeToString(pk))
+	fmt.Printf("Path of the PQ keystore file:        %s\n\n", path)
+	fmt.Printf("- You must NEVER share the keystore file with anyone!\n")
+	fmt.Printf("- You must REMEMBER your password! Without the password, it's impossible to decrypt the key!\n\n")
+	return nil
+}
+
+func antimevPQStatus(ctx *cli.Context) error {
+	ks := makePQAntimevKeystore(ctx)
+	unlockPQKeyStore(ks, utils.MakePQAntiMEVPasswordList(ctx))
+	pk, err := ks.PQKemPubKey()
+	if err != nil {
+		utils.Fatalf("Failed to export ML-KEM-768 public key: %v", err)
+	}
+	keyHash, err := ks.PQKemPubKeyHash()
+	if err != nil {
+		utils.Fatalf("Failed to compute ML-KEM-768 public key hash: %v", err)
+	}
+	path, _ := ks.Path()
+	fmt.Printf("PQ antimev keystore status:\n")
+	fmt.Printf("- Keystore path: {%s}\n", path)
+	fmt.Printf("- ML-KEM-768 key hash: {%s}\n", keyHash.Hex())
+	fmt.Printf("- ML-KEM-768 public key (%d bytes): {%s}\n", len(pk), hex.EncodeToString(pk))
+	return nil
+}
+
+func antimevPQUpdate(ctx *cli.Context) error {
+	ks := makePQAntimevKeystore(ctx)
+	unlockPQKeyStore(ks, utils.MakePQAntiMEVPasswordList(ctx))
+	newPassword := utils.GetPassPhraseWithList("Please give a new password. Do not forget this password.", true, 0, nil)
+	ks.UpdatePassword(newPassword)
+	if err := ks.Persist(); err != nil {
+		utils.Fatalf("Could not update the PQ keystore: %v", err)
 	}
 	return nil
 }
