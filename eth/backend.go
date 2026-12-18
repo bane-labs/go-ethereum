@@ -125,6 +125,7 @@ type Ethereum struct {
 	engine          consensus.Engine
 	accountManager  *accounts.Manager
 	antimevKeystore *antimev.KeyStore
+	pqKeystore      *antimev.PQKeyStore
 
 	filterMaps      *filtermaps.FilterMaps
 	closeFilterMaps chan chan struct{}
@@ -234,6 +235,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		fmBlockProcCh:   make(chan bool, 10),
 	}
 	eth.antimevKeystore = stack.AntiMEVKeyStore()
+	eth.pqKeystore = stack.PQAntiMEVKeyStore()
 	// Override the address that mining rewards will be sent to.
 	if chainConfig.DBFT != nil {
 		eth.feeRecipient = chainConfig.DBFT.Coinbase
@@ -463,6 +465,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		bft.WithEthAPIBackend(eth.APIBackend)
 		bft.WithBroadcast(eth.dbftSrv.BroadcastMessage)
 		bft.WithRequestBlobs(eth.handler.RequestCachedBlobs)
+		bft.WithRequestPQSidecars(eth.handler.RequestCachedPQSidecars)
 		err := bft.WithLogLevel(config.DBFTLogLevel)
 		if err != nil {
 			return nil, err
@@ -481,12 +484,16 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	stack.RegisterLifecycle(eth)
 
 	// Set up local beacon client
-	var blobCacheFilter beaconMiner.BlobFilterFn
+	var (
+		blobCacheFilter      beaconMiner.BlobFilterFn
+		pqSidecarCacheFilter beaconMiner.PQSidecarFilterFn
+	)
 	if bft != nil {
 		blobCacheFilter = bft.FilterMissingBlob
+		pqSidecarCacheFilter = bft.FilterMissingPQSidecar
 	}
 	eth.internalRPC = stack.Attach()
-	eth.beacon = beaconImpl.New(eth, eth.Downloader(), eth.internalRPC, eth.feeRecipient, eth.shouldPreserve, blobCacheFilter, nil)
+	eth.beacon = beaconImpl.New(eth, eth.Downloader(), eth.internalRPC, eth.feeRecipient, eth.shouldPreserve, blobCacheFilter, pqSidecarCacheFilter)
 	eth.handler.setPQSidecarVerifier(eth.verifyInboundPQSidecar)
 	eth.handler.connectBeacon(eth.beacon, bft != nil)
 	// Since we have a beacon client, we use it to fetch blobs and forget about the blob pool.
@@ -674,24 +681,40 @@ func (s *Ethereum) StartMining() error {
 				log.Error("Etherbase account unavailable locally", "err", err)
 				return fmt.Errorf("signer missing: %v", err)
 			}
-			dkgIdentity := s.antimevKeystore.Address()
-			if eb != dkgIdentity {
-				log.Error("Antimev keystore mismatch", "consensus address", eb, "keystore", dkgIdentity)
-				return fmt.Errorf("keystore address mismatch: %v", dkgIdentity)
-			}
-			log.Info("Initializing BFT consensus",
-				"account", eb.String())
-			bft.Authorize(eb, wallet.SignData, s.antimevKeystore)
-			err = bft.WithZKFiles(
-				s.config.OneMsgR1CSPath,
-				s.config.TwoMsgR1CSPath,
-				s.config.SevenMsgR1CSPath,
-				s.config.OneMsgProvingKeyPath,
-				s.config.TwoMsgProvingKeyPath,
-				s.config.SevenMsgProvingKeyPath,
-			)
-			if err != nil {
-				return fmt.Errorf("DKG initialization failed: %v", err)
+			head := s.blockchain.CurrentHeader()
+			isPQActive := head != nil && s.blockchain.Config().IsNeoXPQAMEV(head.Number)
+			if isPQActive {
+				if s.pqKeystore == nil || !s.pqKeystore.IsLoaded() {
+					return fmt.Errorf("standalone PQ antimev keystore is not unlocked")
+				}
+				pqKeyHash, _ := s.pqKeystore.PQKemPubKeyHash()
+				log.Info("Initializing BFT consensus (post-quantum Anti-MEV mode)",
+					"account", eb.String(), "pqPubKeyHash", pqKeyHash.Hex())
+				bft.Authorize(eb, wallet.SignData, nil)
+				bft.AuthorizePQ(s.pqKeystore)
+			} else {
+				dkgIdentity := s.antimevKeystore.Address()
+				if eb != dkgIdentity {
+					log.Error("Antimev keystore mismatch", "consensus address", eb, "keystore", dkgIdentity)
+					return fmt.Errorf("keystore address mismatch: %v", dkgIdentity)
+				}
+				if s.pqKeystore != nil && s.pqKeystore.IsLoaded() {
+					bft.AuthorizePQ(s.pqKeystore)
+				}
+				log.Info("Initializing BFT consensus",
+					"account", eb.String())
+				bft.Authorize(eb, wallet.SignData, s.antimevKeystore)
+				err = bft.WithZKFiles(
+					s.config.OneMsgR1CSPath,
+					s.config.TwoMsgR1CSPath,
+					s.config.SevenMsgR1CSPath,
+					s.config.OneMsgProvingKeyPath,
+					s.config.TwoMsgProvingKeyPath,
+					s.config.SevenMsgProvingKeyPath,
+				)
+				if err != nil {
+					return fmt.Errorf("DKG initialization failed: %v", err)
+				}
 			}
 		}
 

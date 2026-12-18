@@ -21,6 +21,7 @@ type Signer struct {
 	Signer       common.Address
 	SignFn       SignerFn
 	AmevKeystore *antimev.KeyStore
+	PQKeystore   *antimev.PQKeyStore
 }
 
 // Sign implements dbftCrypto.PrivateKey interface and signs the given message.
