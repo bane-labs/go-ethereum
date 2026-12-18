@@ -483,6 +483,12 @@ func (b *backendMock) EnvelopeFee(ctx context.Context) (*big.Int, error) {
 func (b *backendMock) MaxEnvelopeGas(ctx context.Context) (*big.Int, error) {
 	return big.NewInt(42), nil
 }
+func (b *backendMock) PQCommittee(ctx context.Context) (*antimev.PQCommitteeInfo, error) {
+	return nil, errors.New("not supported")
+}
+func (b *backendMock) UploadPQEnvelope(ctx context.Context, args antimev.UploadPQEnvelopeArgs) (common.Hash, error) {
+	return common.Hash{}, errors.New("not supported")
+}
 func (b *backendMock) BlobBaseFee(ctx context.Context) *big.Int { return big.NewInt(42) }
 func (b *backendMock) BaseFee(ctx context.Context) *big.Int     { return big.NewInt(42) }
 

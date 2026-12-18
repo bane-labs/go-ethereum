@@ -268,6 +268,21 @@ func (ps *peerSet) beaconsWithoutBlockBlobs(hash common.Hash) []*beaconPeer {
 	return list
 }
 
+// beaconsWithoutPQSidecar retrieves BEACON4+ peers that are not known to hold a
+// given pending PQ envelope sidecar hash.
+func (ps *peerSet) beaconsWithoutPQSidecar(hash common.Hash) []*beaconPeer {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	list := make([]*beaconPeer, 0, len(ps.beacons))
+	for _, p := range ps.beacons {
+		if p.Version() >= beacon.BEACON4 && !p.KnownPQSidecar(hash) {
+			list = append(list, p)
+		}
+	}
+	return list
+}
+
 // all returns all current peers.
 func (ps *peerSet) all() []*ethPeer {
 	ps.lock.RLock()

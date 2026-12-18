@@ -277,6 +277,16 @@ type LegacyPool struct {
 	initDoneCh      chan struct{}  // is closed once the pool is initialized (for tests)
 
 	changesSinceReorg int // A counter for how many drops we've performed in-between reorg.
+
+	pqEnvelopeValidator func(tx *types.Transaction, from common.Address) error
+}
+
+// SetPQEnvelopeValidator installs a validator callback invoked for V2 PQ Envelope
+// transactions (0xfffffffe prefix, 76 bytes) during mempool admission.
+func (pool *LegacyPool) SetPQEnvelopeValidator(fn func(tx *types.Transaction, from common.Address) error) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	pool.pqEnvelopeValidator = fn
 }
 
 type txpoolResetRequest struct {
@@ -698,6 +708,7 @@ func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 			}
 			return nil
 		},
+		ValidatePQEnvelope: pool.pqEnvelopeValidator,
 	}
 	if err := txpool.ValidateTransactionWithState(tx, pool.signer, opts); err != nil {
 		return err

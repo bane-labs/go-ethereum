@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/dchest/siphash"
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	beaconfetch "github.com/ethereum/go-ethereum/beacon/impl/fetcher"
 	beaconSync "github.com/ethereum/go-ethereum/beacon/impl/synchronizer"
@@ -126,6 +127,9 @@ type Beacon interface {
 	GetBlob(hash common.Hash) (hexutil.Bytes, hexutil.Bytes, []hexutil.Bytes)
 	RequestBlobs(hashes []common.Hash) []common.Hash
 	NotifyBlobs(blobs *engine.BlobsBundle)
+	HasPQSidecar(hash common.Hash) bool
+	GetPQSidecar(hash common.Hash) (*antimev.PQSidecarEntry, bool)
+	NotifyPQSidecars(entries []*antimev.PQSidecarEntry) []common.Hash
 }
 
 // FileSystem is enough of a FileSystem to satisfy [Service].
@@ -211,6 +215,7 @@ type handler struct {
 
 	downloader     *downloader.Downloader
 	beacon         Beacon
+	verifyPQSidecar func(*beaconproto.PendingPQSidecar) (*antimev.PQSidecarEntry, error)
 	fs             FileSystem
 	blobSync       bool
 	txFetcher      *fetcher.TxFetcher
@@ -338,6 +343,12 @@ func (h *handler) connectBeacon(beacon Beacon, enableSync bool) {
 		FetchBodies: h.fetchBodies,
 		FetchBALs:   h.fetchBALs,
 	})
+}
+
+// setPQSidecarVerifier registers the callback used by beaconHandler to verify
+// inbound PQ envelope sidecars against on-chain KeyManagementV2 committee keys.
+func (h *handler) setPQSidecarVerifier(fn func(*beaconproto.PendingPQSidecar) (*antimev.PQSidecarEntry, error)) {
+	h.verifyPQSidecar = fn
 }
 
 // protoTracker tracks the number of active protocol handlers.
@@ -1036,6 +1047,46 @@ func (h *handler) RequestCachedBlobs(versionedHashed []common.Hash) {
 			err := peer.RequestPendingBlobs(hash[start:stop])
 			if err != nil {
 				log.Error("Failed to request blobs", "hash", hash, "peer", peer.ID(), "error", err)
+			}
+		}
+	}
+}
+
+// AnnouncePQSidecar announces a cached PQ envelope sidecar hash to all BEACON4+
+// peers that are not yet known to hold it.
+func (h *handler) AnnouncePQSidecar(hash common.Hash) {
+	peers := h.peers.beaconsWithoutPQSidecar(hash)
+	for _, peer := range peers {
+		peer.AsyncSendNewPQSidecarHash(hash)
+	}
+	log.Trace("Announced PQ sidecar", "hash", hash, "recipients", len(peers))
+}
+
+// RequestCachedPQSidecars requests missing PQ envelope sidecars from BEACON4+ peers.
+func (h *handler) RequestCachedPQSidecars(hashes []common.Hash) {
+	if len(hashes) == 0 {
+		return
+	}
+	missing := make([]common.Hash, 0, len(hashes))
+	for _, hash := range hashes {
+		if h.beacon != nil && h.beacon.HasPQSidecar(hash) {
+			continue
+		}
+		missing = append(missing, hash)
+	}
+	if len(missing) == 0 {
+		return
+	}
+	peers := h.peers.allBeacons()
+	const maxPQBatch = maxPQSidecarsServe
+	for start := 0; start < len(missing); start += maxPQBatch {
+		stop := min(start+maxPQBatch, len(missing))
+		for _, peer := range peers {
+			if peer.Version() < beaconproto.BEACON4 {
+				continue
+			}
+			if err := peer.RequestPendingPQSidecars(missing[start:stop]); err != nil {
+				log.Error("Failed to request PQ sidecars", "count", stop-start, "peer", peer.ID(), "error", err)
 			}
 		}
 	}

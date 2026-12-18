@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -44,6 +45,10 @@ const (
 
 	// maxBlobsServe is the maximum number of cached blobs to serve.
 	maxBlobsServe = 32
+
+	// maxPQSidecarsServe is the maximum number of cached PQ sidecars to serve or
+	// request in a single BEACON4 message.
+	maxPQSidecarsServe = 16
 )
 
 // beaconHandler implements the eth.Backend interface to handle the various network
@@ -97,6 +102,15 @@ func (h *beaconHandler) Handle(peer *beacon.Peer, packet beacon.Packet) error {
 
 	case *beacon.PendingBlobsPacket:
 		return h.handlePendingBlobs(peer, packet)
+
+	case *beacon.NewPQSidecarHashesPacket:
+		return h.handleNewPQSidecarHashes(peer, packet)
+
+	case *beacon.GetPendingPQSidecarsPacket:
+		return h.handleGetPendingPQSidecarsPacket(peer, packet)
+
+	case *beacon.PendingPQSidecarsPacket:
+		return h.handlePendingPQSidecars(peer, packet)
 
 	default:
 		return fmt.Errorf("unexpected beacon packet type: %T", packet)
@@ -498,5 +512,81 @@ func (h *beaconHandler) handlePendingBlobs(peer *beacon.Peer, packet *beacon.Pen
 		return fmt.Errorf("failed to verify cells for blobs: %w", err)
 	}
 	h.beacon.NotifyBlobs(&bundle)
+	return nil
+}
+
+func (h *beaconHandler) handleNewPQSidecarHashes(peer *beacon.Peer, packet *beacon.NewPQSidecarHashesPacket) error {
+	if h.beacon == nil || len(*packet) == 0 {
+		return nil
+	}
+	missing := make([]common.Hash, 0, min(len(*packet), maxPQSidecarsServe))
+	for _, hash := range *packet {
+		if len(missing) >= maxPQSidecarsServe {
+			break
+		}
+		if !h.beacon.HasPQSidecar(hash) {
+			missing = append(missing, hash)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return peer.RequestPendingPQSidecars(missing)
+}
+
+func (h *beaconHandler) handleGetPendingPQSidecarsPacket(peer *beacon.Peer, packet *beacon.GetPendingPQSidecarsPacket) error {
+	var (
+		bytes    int
+		lookups  int
+		sidecars []*beacon.PendingPQSidecar
+	)
+	if h.beacon != nil {
+		for _, hash := range packet.GetPendingPQSidecarsRequest {
+			if bytes >= softResponseLimit || len(sidecars) >= maxPQSidecarsServe || lookups >= 2*maxPQSidecarsServe {
+				break
+			}
+			lookups++
+			entry, ok := h.beacon.GetPQSidecar(hash)
+			if !ok || entry == nil {
+				continue
+			}
+			ctxBytes := entry.Context.Bytes()
+			sidecars = append(sidecars, &beacon.PendingPQSidecar{
+				Epoch:   entry.Epoch,
+				Context: ctxBytes[:],
+				Raw:     entry.Raw,
+			})
+			bytes += len(entry.Raw) + len(ctxBytes)
+		}
+	}
+	return peer.ReplyPendingPQSidecars(packet.RequestId, sidecars)
+}
+
+func (h *beaconHandler) handlePendingPQSidecars(peer *beacon.Peer, packet *beacon.PendingPQSidecarsPacket) error {
+	if h.beacon == nil || h.verifyPQSidecar == nil || len(packet.PendingPQSidecarsResponse) == 0 {
+		return nil
+	}
+	verified := make([]*antimev.PQSidecarEntry, 0, len(packet.PendingPQSidecarsResponse))
+	for _, sc := range packet.PendingPQSidecarsResponse {
+		if sc == nil {
+			continue
+		}
+		if h.beacon.HasPQSidecar(sc.Hash()) {
+			continue
+		}
+		entry, err := h.verifyPQSidecar(sc)
+		if err != nil {
+			log.Debug("Rejected inbound PQ sidecar", "peer", peer.ID(), "hash", sc.Hash(), "err", err)
+			continue
+		}
+		verified = append(verified, entry)
+	}
+	if len(verified) == 0 {
+		return nil
+	}
+	added := h.beacon.NotifyPQSidecars(verified)
+	for _, hash := range added {
+		(*handler)(h).AnnouncePQSidecar(hash)
+	}
 	return nil
 }

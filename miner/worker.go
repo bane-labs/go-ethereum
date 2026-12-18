@@ -424,6 +424,21 @@ func (miner *Miner) commitTransaction(ctx context.Context, env *environment, tx 
 			log.Trace("Ignoring envelope transaction more than limit", "hash", tx.Hash, "limit", envelopNumberLimit)
 			return nil
 		}
+		if miner.chainConfig.IsNeoXPQAMEV(env.header.Number) && antimev.IsEnvelopeV2(tx) {
+			miner.confMu.RLock()
+			validator := miner.pqEnvelopeValidator
+			miner.confMu.RUnlock()
+			if validator != nil {
+				from, err := types.Sender(env.signer, tx)
+				if err != nil {
+					return err
+				}
+				if err := validator(tx, from); err != nil {
+					log.Debug("Skipping V2 PQ envelope without cached sidecar", "hash", tx.Hash(), "err", err)
+					return err
+				}
+			}
+		}
 	}
 	receipt, bal, err := miner.applyTransaction(ctx, env, tx)
 	if err != nil {
