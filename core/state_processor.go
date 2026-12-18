@@ -623,9 +623,13 @@ func processKeyManagementOnPersist(evm *vm.EVM, blockAccessList *bal.Constructio
 	if !evm.ChainConfig().IsNeoXDKG(evm.Context.BlockNumber) {
 		return nil
 	}
-	data, err := systemcontracts.KeyManagementABIBasic.Pack("onPersistV2")
+	method := "onPersistV2"
+	if evm.ChainConfig().IsNeoXPQAMEV(evm.Context.BlockNumber) {
+		method = "onPersistV3"
+	}
+	data, err := systemcontracts.KeyManagementABIBasic.Pack(method)
 	if err != nil {
-		return fmt.Errorf("failed to pack KeyManagement onPersistV2 call: %w", err)
+		return fmt.Errorf("failed to pack KeyManagement %s call: %w", method, err)
 	}
 	return applyLocalSystemCall(systemcontracts.KeyManagementProxyHash, data, evm, blockAccessList)
 }

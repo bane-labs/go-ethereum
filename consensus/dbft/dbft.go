@@ -49,6 +49,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/pqtpke"
 	"github.com/ethereum/go-ethereum/crypto/tpke"
 	dbftproto "github.com/ethereum/go-ethereum/eth/protocols/dbft"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -195,6 +196,15 @@ type DBFT struct {
 	blobSub      event.Subscription
 	blobEvents   chan []common.Hash
 
+	// Post-quantum Anti-MEV sidecar fetcher, event channel, and committee cache.
+	requestPQSidecars func(hashes []common.Hash)
+	pqSidecarCbList   atomic.Value
+	pqSidecarSub      event.Subscription
+	pqSidecarEvents   chan []common.Hash
+	pqCommitteeMu     sync.RWMutex
+	pqCommitteeCache  map[uint32]*pqtpke.CommitteePublicKey
+	pqKemRegLastBlock atomic.Uint64
+
 	// various chain/mempool events and subscription management:
 	chainHeadSub    event.Subscription
 	chainHeadEvents chan core.ChainHeadEvent
@@ -205,10 +215,11 @@ type DBFT struct {
 	config  *config  // Consensus engine configuration parameters
 	zkFiles *zkFiles // ZK-DKG configuration parameters
 
-	signer       common.Address    // Ethereum address of the signing key
-	signFn       SignerFn          // Signer function to authorize hashes with
-	amevKeystore *antimev.KeyStore // anti-MEV keystore responsible for DKG and encrypted transactions decryption
-	lock         sync.RWMutex      // Protects signer, signFn and amevKeystore fields
+	signer       common.Address      // Ethereum address of the signing key
+	signFn       SignerFn            // Signer function to authorize hashes with
+	amevKeystore *antimev.KeyStore   // legacy BLS anti-MEV keystore (optional after NeoXPQAMEV)
+	pqKeystore   *antimev.PQKeyStore // standalone post-quantum ML-KEM-768 keystore
+	lock         sync.RWMutex        // Protects signer, signFn, amevKeystore, and pqKeystore fields
 
 	envelopeFeed event.Feed              // Event feed for new Envelopes
 	blockFeed    event.Feed              // Event feed for new Blocks
@@ -336,6 +347,7 @@ func New(chainCfg *params.ChainConfig, _ ethdb.Database) (*DBFT, error) {
 
 		messages:        make(chan Payload, msgsChCap),
 		blobEvents:      make(chan []common.Hash, blobSubCap),
+		pqSidecarEvents: make(chan []common.Hash, blobSubCap),
 		chainHeadEvents: make(chan core.ChainHeadEvent, 2),
 		syncingEvents:   make(chan bool, 2),
 
@@ -417,7 +429,7 @@ func buildLogger() (*zap.Logger, *zap.AtomicLevel, error) {
 // getKeyPairCb is a dbft library setting callback.
 func (c *DBFT) getKeyPairCb(keys []dbft.PublicKey) (int, dbft.PrivateKey, dbft.PublicKey) {
 	c.lock.RLock()
-	signer, signFn, ks := c.signer, c.signFn, c.amevKeystore
+	signer, signFn, ks, pqKS := c.signer, c.signFn, c.amevKeystore, c.pqKeystore
 	c.lock.RUnlock()
 
 	// Bail out if we're unauthorized to sign a block
@@ -427,6 +439,7 @@ func (c *DBFT) getKeyPairCb(keys []dbft.PublicKey) (int, dbft.PrivateKey, dbft.P
 				Signer:       signer,
 				SignFn:       signFn,
 				AmevKeystore: ks,
+				PQKeystore:   pqKS,
 			}
 			return i,
 				s,
@@ -502,11 +515,13 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 	// Avoid copying and may safely change the block itself, as this part
 	// of code is guaranteed to be called once by dBFT.
 	var pub *tpke.PublicKey
-	if c.chain.Config().IsNeoXAMEV(dbftBlock.header.Number) {
+	if c.chain.Config().IsNeoXAMEV(dbftBlock.header.Number) && !c.chain.Config().IsNeoXPQAMEV(dbftBlock.header.Number) {
 		c.lock.RLock()
 		ks := c.amevKeystore
 		c.lock.RUnlock()
-		pub, _ = ks.GlobalPublicKey()
+		if ks != nil {
+			pub, _ = ks.GlobalPublicKey()
+		}
 	}
 	witness, err := c.getBlockWitness(pub, dbftBlock)
 	if err != nil {
@@ -545,6 +560,7 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 	}
 
 	c.postBlock(block.Header(), state)
+	c.cleanupConfirmedPQSidecars(dbftBlock.transactions)
 	return nil
 }
 
@@ -652,20 +668,38 @@ func (c *DBFT) getVerifiedCb() []*types.Transaction {
 
 // requestTxCb is a dbft library setting callback.
 func (c *DBFT) requestTxCb(misses iter.Seq[common.Hash]) {
-	// Retrieve versionedHashes of missing blobs based on PrepareRequest data.
+	// Retrieve versionedHashes of missing blobs and hashes of missing PQ sidecars
+	// based on PrepareRequest data.
 	ctx := c.dbft.Context
 	req := ctx.PreparationPayloads[ctx.PrimaryIndex].GetPrepareRequest().(*prepareRequest)
-	missing := make([]common.Hash, 0, len(req.missingBlobs))
+	missingBlobs := make([]common.Hash, 0, len(req.missingBlobs))
+	missingPQ := make([]common.Hash, 0, len(req.missingPQSidecars))
 	for h := range misses {
-		missing = append(missing, req.Txs[req.missingTxs[h]].BlobHashes()...)
+		idx, ok := req.missingTxs[h]
+		if !ok {
+			continue
+		}
+		tx := req.Txs[idx]
+		if tx.Type() == types.BlobTxType {
+			missingBlobs = append(missingBlobs, tx.BlobHashes()...)
+		} else if hdr, err := antimev.DecodeEnvelopeV2(tx); err == nil {
+			missingPQ = append(missingPQ, hdr.SidecarHash)
+		}
 	}
-	c.blobCbList.Store(missing)
-	c.requestBlobs(missing)
+	c.blobCbList.Store(missingBlobs)
+	if len(missingBlobs) > 0 && c.requestBlobs != nil {
+		c.requestBlobs(missingBlobs)
+	}
+	c.pqSidecarCbList.Store(missingPQ)
+	if len(missingPQ) > 0 && c.requestPQSidecars != nil {
+		c.requestPQSidecars(missingPQ)
+	}
 }
 
 // stopTxFlowCb is a dbft library setting callback.
 func (c *DBFT) stopTxFlowCb() {
 	c.blobCbList.Store([]common.Hash{})
+	c.pqSidecarCbList.Store([]common.Hash{})
 }
 
 // newPrepareRequestCb is a dbft library setting callback.
@@ -797,7 +831,7 @@ func (c *DBFT) verifyCommitCb(p dbft.ConsensusPayload[common.Hash, *types.Transa
 	case dbftutil.ExtraV0:
 		expectedLen = crypto.SignatureLength
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:
-		if c.config.enforceECDSASignatures || (!isAMEV && c.chain.Config().IsNeoXAMEV(new(big.Int).Add(h, bigOne))) {
+		if c.config.enforceECDSASignatures || c.chain.Config().IsNeoXPQAMEV(h) || (!isAMEV && c.chain.Config().IsNeoXAMEV(new(big.Int).Add(h, bigOne))) {
 			expectedLen = crypto.SignatureLength
 		} else {
 			expectedLen = tpke.SignatureShareLen
@@ -843,7 +877,7 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 	extra := dbftutil.Extra(req.SealingProposal.Extra)
 	if c.chain.Config().IsNeoXAMEV(req.SealingProposal.Number) && (extra.Version() == dbftutil.ExtraV1 || extra.Version() == dbftutil.ExtraV2) {
 		var expected = dbftutil.ExtraV1ThresholdScheme
-		if c.config.enforceECDSASignatures {
+		if c.config.enforceECDSASignatures || c.chain.Config().IsNeoXPQAMEV(req.SealingProposal.Number) {
 			expected = dbftutil.ExtraV1ECDSAScheme
 		}
 		if extra.SignatureScheme() != expected {
@@ -924,8 +958,21 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 // the unknown hashes in the prepareRequest.
 func (c *DBFT) processMissingTransactions(req *prepareRequest) {
 	missingBlobs := make(map[common.Hash]struct{})
+	missingPQSidecars := make(map[common.Hash]struct{})
 	missingTxs := make(map[common.Hash]int)
+	isPQ := c.chain != nil && req.SealingProposal != nil && c.chain.Config().IsNeoXPQAMEV(req.SealingProposal.Number)
 	for i, tx := range req.Txs {
+		if isPQ && c.pendingCache != nil {
+			if hdr, err := antimev.DecodeEnvelopeV2(tx); err == nil {
+				// V2 PQ envelope transactions require a verified PQSidecar from the beacon
+				// client before the backup can produce decryption shares.
+				if !c.pendingCache.HasPQSidecars([]common.Hash{hdr.SidecarHash}) {
+					missingPQSidecars[hdr.SidecarHash] = struct{}{}
+					missingTxs[tx.Hash()] = i
+				}
+				continue
+			}
+		}
 		if tx.Type() != types.BlobTxType {
 			continue
 		}
@@ -942,6 +989,7 @@ func (c *DBFT) processMissingTransactions(req *prepareRequest) {
 		}
 	}
 	req.missingBlobs = missingBlobs
+	req.missingPQSidecars = missingPQSidecars
 	req.missingTxs = missingTxs
 }
 
@@ -1087,93 +1135,104 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		pre = b.(*PreBlock)
 	)
 	// A short path: there's no envelopes at all, use proposed transactions as-is.
-	if len(pre.envelopesData) == 0 {
+	envCount := pre.envelopeCount()
+	if envCount == 0 {
 		pre.finalTransactions = pre.transactions
 	} else {
-		var (
-			encryptedKeysCurr = make([]*tpke.CipherText, 0, len(pre.envelopesData))
-			encryptedKeysPrev []*tpke.CipherText
-			encryptedMsgsCurr = make([][]byte, 0, len(pre.envelopesData))
-			encryptedMsgsPrev [][]byte
-			currSharesCnt     int
-			prevSharesCnt     int
-		)
-		for _, d := range pre.envelopesData {
-			if d.dkgRound == pre.dkgRound {
-				encryptedKeysCurr = append(encryptedKeysCurr, d.encryptedKey)
-				encryptedMsgsCurr = append(encryptedMsgsCurr, d.encryptedMsg)
-				currSharesCnt++
-			} else {
-				encryptedKeysPrev = append(encryptedKeysPrev, d.encryptedKey)
-				encryptedMsgsPrev = append(encryptedMsgsPrev, d.encryptedMsg)
-				prevSharesCnt++
+		var decryptedTxsBytes [][]byte
+		if pre.isPQ {
+			var err error
+			decryptedTxsBytes, err = c.pqDecryptPreBlock(pre, &ctx)
+			if err != nil {
+				return err
 			}
-		}
-
-		var (
-			sharesCurr = make(map[int][]*tpke.DecryptionShare, ctx.M())
-			sharesPrev = make(map[int][]*tpke.DecryptionShare)
-			blockNum   = pre.header.Number.Uint64() - 1
-		)
-		for _, preC := range ctx.PreCommitPayloads {
-			if preC != nil && preC.ViewNumber() == ctx.ViewNumber {
-				dkgIndex, err := c.backend.GetDKGIndex(blockNum, int(preC.ValidatorIndex()))
-				if err != nil {
-					return fmt.Errorf("get DKG index failed: ValidatorIndex %d, block height %d", int(preC.ValidatorIndex()), blockNum)
-				}
-				curr, prev := preC.GetPreCommit().(*preCommit).Shares()
-				if len(curr) == currSharesCnt {
-					// Indexes in shares map must use DKG index.
-					sharesCurr[dkgIndex] = curr
+		} else {
+			var (
+				encryptedKeysCurr = make([]*tpke.CipherText, 0, len(pre.envelopesV1))
+				encryptedKeysPrev []*tpke.CipherText
+				encryptedMsgsCurr = make([][]byte, 0, len(pre.envelopesV1))
+				encryptedMsgsPrev [][]byte
+				currSharesCnt     int
+				prevSharesCnt     int
+			)
+			for _, d := range pre.envelopesV1 {
+				if d.dkgRound == pre.dkgRound {
+					encryptedKeysCurr = append(encryptedKeysCurr, d.encryptedKey)
+					encryptedMsgsCurr = append(encryptedMsgsCurr, d.encryptedMsg)
+					currSharesCnt++
 				} else {
-					log.Error("number of shares for the current round mismatch",
-						"round", pre.dkgRound,
-						"validator", preC.ValidatorIndex(),
-						"validator DKG index", dkgIndex,
-						"expected", currSharesCnt,
-						"actual", len(curr))
-				}
-				if len(prev) == prevSharesCnt {
-					// Indexes in shares map must use DKG index.
-					sharesPrev[dkgIndex] = prev
-				} else {
-					log.Error("number of shares for the previous round mismatch",
-						"round", pre.dkgRound-1,
-						"validator", preC.ValidatorIndex(),
-						"validator DKG index", dkgIndex,
-						"expected", prevSharesCnt,
-						"actual", len(prev))
+					encryptedKeysPrev = append(encryptedKeysPrev, d.encryptedKey)
+					encryptedMsgsPrev = append(encryptedMsgsPrev, d.encryptedMsg)
+					prevSharesCnt++
 				}
 			}
-		}
 
-		c.lock.RLock()
-		ks := c.amevKeystore
-		c.lock.RUnlock()
-		decryptedTxsBytes, err := ks.AggregateAndDecryptWithShare(encryptedKeysCurr, encryptedMsgsCurr, sharesCurr)
-		if err != nil {
-			// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
-			return fmt.Errorf("failed to decrypt Encrypted transactions for the current DKG round %d, not enough valid shares: %w", pre.dkgRound, err)
-		}
-		var decryptedTxsBytesPrev [][]byte
-		if pre.dkgRound >= crossEpochDecryptionStartRound {
-			decryptedTxsBytesPrev, err = ks.AggregateAndDecryptWithReshare(encryptedKeysPrev, encryptedMsgsPrev, sharesPrev)
+			var (
+				sharesCurr = make(map[int][]*tpke.DecryptionShare, ctx.M())
+				sharesPrev = make(map[int][]*tpke.DecryptionShare)
+				blockNum   = pre.header.Number.Uint64() - 1
+			)
+			for _, preC := range ctx.PreCommitPayloads {
+				if preC != nil && preC.ViewNumber() == ctx.ViewNumber {
+					dkgIndex, err := c.backend.GetDKGIndex(blockNum, int(preC.ValidatorIndex()))
+					if err != nil {
+						return fmt.Errorf("get DKG index failed: ValidatorIndex %d, block height %d", int(preC.ValidatorIndex()), blockNum)
+					}
+					curr, prev := preC.GetPreCommit().(*preCommit).SharesV1()
+					if len(curr) == currSharesCnt {
+						// Indexes in shares map must use DKG index.
+						sharesCurr[dkgIndex] = curr
+					} else {
+						log.Error("number of shares for the current round mismatch",
+							"round", pre.dkgRound,
+							"validator", preC.ValidatorIndex(),
+							"validator DKG index", dkgIndex,
+							"expected", currSharesCnt,
+							"actual", len(curr))
+					}
+					if len(prev) == prevSharesCnt {
+						// Indexes in shares map must use DKG index.
+						sharesPrev[dkgIndex] = prev
+					} else {
+						log.Error("number of shares for the previous round mismatch",
+							"round", pre.dkgRound-1,
+							"validator", preC.ValidatorIndex(),
+							"validator DKG index", dkgIndex,
+							"expected", prevSharesCnt,
+							"actual", len(prev))
+					}
+				}
+			}
+
+			c.lock.RLock()
+			ks := c.amevKeystore
+			c.lock.RUnlock()
+			var err error
+			decryptedTxsBytes, err = ks.AggregateAndDecryptWithShare(encryptedKeysCurr, encryptedMsgsCurr, sharesCurr)
 			if err != nil {
 				// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
-				return fmt.Errorf("failed to decrypt Encrypted transactions for the previous DKG round %d, not enough valid shares: %w", pre.dkgRound-1, err)
+				return fmt.Errorf("failed to decrypt Encrypted transactions for the current DKG round %d, not enough valid shares: %w", pre.dkgRound, err)
 			}
-		}
+			var decryptedTxsBytesPrev [][]byte
+			if pre.dkgRound >= crossEpochDecryptionStartRound {
+				decryptedTxsBytesPrev, err = ks.AggregateAndDecryptWithReshare(encryptedKeysPrev, encryptedMsgsPrev, sharesPrev)
+				if err != nil {
+					// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
+					return fmt.Errorf("failed to decrypt Encrypted transactions for the previous DKG round %d, not enough valid shares: %w", pre.dkgRound-1, err)
+				}
+			}
 
-		// Merge two slices of decrypted transactions into a single slice preserving original Envelopes order.
-		if len(decryptedTxsBytes)+len(decryptedTxsBytesPrev) != len(pre.envelopesData) {
-			// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
-			return fmt.Errorf("invalid number of Decrypted transactions: expected %d, actual %d", len(pre.envelopesData), len(decryptedTxsBytes)+len(decryptedTxsBytesPrev))
-		}
-		var prevI int
-		for i, d := range pre.envelopesData {
-			if d.dkgRound != pre.dkgRound {
-				decryptedTxsBytes = slices.Insert(decryptedTxsBytes, i, decryptedTxsBytesPrev[prevI])
-				prevI++
+			// Merge two slices of decrypted transactions into a single slice preserving original Envelopes order.
+			if len(decryptedTxsBytes)+len(decryptedTxsBytesPrev) != len(pre.envelopesV1) {
+				// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
+				return fmt.Errorf("invalid number of Decrypted transactions: expected %d, actual %d", len(pre.envelopesV1), len(decryptedTxsBytes)+len(decryptedTxsBytesPrev))
+			}
+			var prevI int
+			for i, d := range pre.envelopesV1 {
+				if d.dkgRound != pre.dkgRound {
+					decryptedTxsBytes = slices.Insert(decryptedTxsBytes, i, decryptedTxsBytesPrev[prevI])
+					prevI++
+				}
 			}
 		}
 
@@ -1203,7 +1262,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 			j                    int
 			txx                  = make([]*types.Transaction, 0)
 			blobGasUsed          uint64
-			envelopes            = make([]*antimev.EnvelopeInfo, len(pre.envelopesData))
+			envelopes            = make([]*antimev.EnvelopeInfo, envCount)
 			signer               = types.MakeSigner(c.chain.Config(), pre.header.Number, pre.header.Time)
 			skipAccounts         = make(map[common.Address]bool) // Record accounts have failed transactions in reconstruction.
 			fallbackToPreBlockTx = func(i int, isEnvelope bool, sender common.Address, decrypted *types.Transaction, err error) {
@@ -1269,7 +1328,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		// No need to reinitialize static pool since it was already initialized in verifyPreBlockCb.
 		// Reset the static pool after processing all transactions.
 		for i := range pre.transactions {
-			isEnvelope := j < len(pre.envelopesData) && pre.envelopesData[j].index == i
+			isEnvelope := j < envCount && pre.envelopeTxIndex(j) == i
 			sender, err := types.Sender(signer, pre.transactions[i])
 			if err != nil || skipAccounts[sender] {
 				if isEnvelope {
@@ -1452,10 +1511,29 @@ func (c *DBFT) newPreBlockFromContext(sealingProposal *types.Header) *PreBlock {
 	// (dBFT has only the full set of their hashes). Once all transactions are
 	// fetched and the commits are collected, SetTransactions callback will be
 	// called by dBFT library to properly initialize PreBlock's transactions.
+	round := uint32(0)
+	if c.dkgSnapshot != nil && c.dkgSnapshot.Round > 0 {
+		round = uint32(c.dkgSnapshot.Round - 1)
+	}
+	isPQ := c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number)
 	res := &PreBlock{
 		header:                 h,
-		dkgRound:               uint32(c.dkgSnapshot.Round - 1),
-		enforceECDSASignatures: c.config.enforceECDSASignatures,
+		dkgRound:               round,
+		enforceECDSASignatures: c.config.enforceECDSASignatures || isPQ,
+		isPQ:                   isPQ,
+	}
+	if isPQ {
+		if c.pendingCache != nil {
+			res.getPQSidecar = c.pendingCache.GetPQSidecar
+		}
+		res.txSigner = types.MakeSigner(c.chain.Config(), h.Number, h.Time)
+		parentHeader := c.chain.GetHeader(h.ParentHash, h.Number.Uint64()-1)
+		if round > 0 {
+			res.pqCommitteeCurr = c.getPQCommittee(round, nil, parentHeader)
+		}
+		if round > 1 {
+			res.pqCommitteePrev = c.getPQCommittee(round-1, nil, parentHeader)
+		}
 	}
 	// Withdrawals are temporary empty if Shanghai is passed.
 	if c.chain.Config().IsShanghai(h.Number, h.Time) {
@@ -1495,10 +1573,10 @@ func (c *DBFT) getBlockWitness(pub *tpke.PublicKey, block *Block) ([]byte, error
 	case dbftutil.ExtraV0:
 		return res, nil
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:
-		// Enforce multisignature-based signing scheme for NeoXAMEV-1 height or if
-		// enforcing configured.
+		// Enforce multisignature-based signing scheme for NeoXAMEV-1 height, post-NeoXPQAMEV
+		// Phase 1 blocks, or if enforcing configured.
 		cfg := c.chain.Config()
-		if c.config.enforceECDSASignatures || (cfg.NeoXAMEVBlock != nil && block.header.Number.Cmp(new(big.Int).Sub(cfg.NeoXAMEVBlock, bigOne)) == 0) {
+		if c.config.enforceECDSASignatures || cfg.IsNeoXPQAMEV(block.header.Number) || (cfg.NeoXAMEVBlock != nil && block.header.Number.Cmp(new(big.Int).Sub(cfg.NeoXAMEVBlock, bigOne)) == 0) {
 			return res, nil
 		}
 
@@ -1586,6 +1664,8 @@ func (c *DBFT) WithBeacon(beacon Beacon, syncing SyncingFn) {
 	c.refreshProposal = beacon.RefreshPendingPayload
 	// The channel to receive verified blob parts from CL.
 	c.blobSub = beacon.SubscribeBlobEvents(c.blobEvents)
+	// The channel to receive verified PQ envelope sidecars from CL.
+	c.pqSidecarSub = beacon.SubscribePQSidecarEvents(c.pqSidecarEvents)
 	// The direct checker of miner working state.
 	c.syncingSub = beacon.SubscribeSyncingEvents(c.syncingEvents)
 	c.syncing = syncing
@@ -1788,8 +1868,8 @@ func (c *DBFT) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 			expected int
 		)
 		if isV1Extra || isV2Extra {
-			if !isAMEV && extra.SignatureScheme() != dbftutil.ExtraV1ECDSAScheme {
-				return fmt.Errorf("%w for pre-NeoXAMEV block: expected %d, got %d", dbftutil.ErrUnexpectedBlockSignatureScheme, dbftutil.ExtraV1ECDSAScheme, extra.SignatureScheme())
+			if (!isAMEV || cfg.IsNeoXPQAMEV(header.Number)) && extra.SignatureScheme() != dbftutil.ExtraV1ECDSAScheme {
+				return fmt.Errorf("%w for block %v: expected %d, got %d", dbftutil.ErrUnexpectedBlockSignatureScheme, header.Number, dbftutil.ExtraV1ECDSAScheme, extra.SignatureScheme())
 			}
 			switch ss := extra.SignatureScheme(); ss {
 			case dbftutil.ExtraV1ECDSAScheme:
@@ -2105,8 +2185,8 @@ func (c *DBFT) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 			extraVersion = dbftutil.ExtraV1
 		}
 		var sigScheme dbftutil.ExtraV1SignatureScheme
-		// Enforce multisignature block signing if we're not at NeoXAMEV yet.
-		if c.config.enforceECDSASignatures || !chain.Config().IsNeoXAMEV(header.Number) {
+		// Enforce multisignature block signing if we're not at NeoXAMEV yet, or once NeoXPQAMEV Phase 1 is active.
+		if c.config.enforceECDSASignatures || !chain.Config().IsNeoXAMEV(header.Number) || chain.Config().IsNeoXPQAMEV(header.Number) {
 			sigScheme = dbftutil.ExtraV1ECDSAScheme
 		} else {
 			sigScheme = dbftutil.ExtraV1ThresholdScheme
@@ -2395,11 +2475,43 @@ events:
 				continue
 			}
 
-			// Once all missing blobs are collected, notify consensus about all missing transactions at once.
-			if len(req.missingBlobs) == 0 {
+			// Once all missing blobs and PQ sidecars are collected, notify consensus about all missing transactions at once.
+			if len(req.missingBlobs) == 0 && len(req.missingPQSidecars) == 0 {
 				for _, i := range req.missingTxs {
-					c.dbft.OnTransaction(req.Txs[i]) // the blob transaction itself (without sidecars) is already present in PrepareRequest.
+					c.dbft.OnTransaction(req.Txs[i]) // the transaction itself (without sidecars) is already present in PrepareRequest.
 				}
+				clear(req.missingTxs)
+			}
+
+		case pqHashes := <-c.pqSidecarEvents:
+			ctx := c.dbft.Context
+			pReq := ctx.PreparationPayloads[ctx.PrimaryIndex]
+			if pReq == nil { // not received yet.
+				continue
+			}
+			var (
+				req       = pReq.GetPrepareRequest().(*prepareRequest)
+				requested bool
+			)
+			if len(req.missingPQSidecars) == 0 {
+				continue
+			}
+			for _, h := range pqHashes {
+				if _, ok := req.missingPQSidecars[h]; ok {
+					delete(req.missingPQSidecars, h)
+					requested = true
+				}
+			}
+			if !requested {
+				continue
+			}
+
+			// Once all missing blobs and PQ sidecars are collected, notify consensus about all missing transactions at once.
+			if len(req.missingBlobs) == 0 && len(req.missingPQSidecars) == 0 {
+				for _, i := range req.missingTxs {
+					c.dbft.OnTransaction(req.Txs[i])
+				}
+				clear(req.missingTxs)
 			}
 
 		case h := <-c.chainHeadEvents:
@@ -2466,6 +2578,9 @@ events:
 	}
 	c.chainHeadSub.Unsubscribe()
 	c.blobSub.Unsubscribe()
+	if c.pqSidecarSub != nil {
+		c.pqSidecarSub.Unsubscribe()
+	}
 	c.syncingSub.Unsubscribe()
 	c.eventLoopRunning.Store(false)
 	log.Info("dBFT event loop stopped")
@@ -2521,6 +2636,24 @@ func (c *DBFT) FilterMissingBlob(blobHashes []common.Hash) []common.Hash {
 	cbList := c.blobCbList.Load()
 	if cbList != nil {
 		for _, h := range blobHashes {
+			if slices.Contains(cbList.([]common.Hash), h) {
+				known = append(known, h)
+			}
+		}
+	}
+	return known
+}
+
+// FilterMissingPQSidecar is a dBFT helper to filter PQ sidecar hashes that are known as missing.
+func (c *DBFT) FilterMissingPQSidecar(hashes []common.Hash) []common.Hash {
+	if c.dbft == nil || !c.dbftStarted.Load() {
+		return nil
+	}
+
+	known := make([]common.Hash, 0, len(hashes))
+	cbList := c.pqSidecarCbList.Load()
+	if cbList != nil {
+		for _, h := range hashes {
 			if slices.Contains(cbList.([]common.Hash), h) {
 				known = append(known, h)
 			}
@@ -2855,6 +2988,10 @@ func (c *DBFT) getGlobalPublicKey(h *types.Header, s *state.StateDB) (*tpke.Publ
 	// original keystore modification.
 	snapshot := c.dkgSnapshot.Copy()
 	c.lock.RLock()
+	if c.amevKeystore == nil {
+		c.lock.RUnlock()
+		return nil, antimev.ErrNoPubKey
+	}
 	keystore := c.amevKeystore.Copy()
 	c.lock.RUnlock()
 
@@ -2885,7 +3022,8 @@ func (c *DBFT) getNextConsensus(h *types.Header, s *state.StateDB) (common.Hash,
 			"err", err)
 	}
 	multisig = dbftutil.GetNextConsensusHash(nextVals)
-	if !c.chain.Config().IsNeoXAMEV(new(big.Int).Add(h.Number, bigOne)) {
+	nextHeight := new(big.Int).Add(h.Number, bigOne)
+	if !c.chain.Config().IsNeoXAMEV(nextHeight) || c.chain.Config().IsNeoXPQAMEV(nextHeight) {
 		return multisig, threshold
 	}
 	pub, err := c.getGlobalPublicKey(h, s)
