@@ -106,6 +106,20 @@ func (b *Block) Verify(pub dbft.PublicKey, sign []byte) error {
 		if pub.(*PublicKey).Account != ecrypto.PubkeyBytesToAddress(pubkey) {
 			return errors.New("invalid block signature")
 		}
+	case dbftutil.ExtraV3:
+		switch ss := extra.SignatureScheme(); ss {
+		case dbftutil.ExtraV3ECDSAScheme:
+			sealHash := HonestSealHashV0(b.header)
+			pubkey, err := ecrypto.Ecrecover(sealHash.Bytes(), sign)
+			if err != nil {
+				return fmt.Errorf("failed to recover public key from signature: %w", err)
+			}
+			if pub.(*PublicKey).Account != ecrypto.PubkeyBytesToAddress(pubkey) {
+				return errors.New("invalid block signature")
+			}
+		default:
+			return fmt.Errorf("%w: %d", dbftutil.ErrUnexpectedBlockSignatureScheme, ss)
+		}
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:
 		switch ss := extra.SignatureScheme(); ss {
 		case dbftutil.ExtraV1ECDSAScheme:

@@ -9,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/systemcontracts"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -409,4 +410,34 @@ func TestPreBlockPQUsesExplicitLocalNodeID(t *testing.T) {
 	pre.pqLocalNodeID = 1
 	require.NoError(t, pre.SetData(&Signer{Signer: valAddrs[0], PQKeystore: kss[0]}))
 	require.Empty(t, (&preCommit{dataExt: pre.Data()}).SharesV2())
+}
+
+func TestCommitWitnessCacheBoundedAndNoColdBackfill(t *testing.T) {
+	memdb := rawdb.NewMemoryDatabase()
+	d := &DBFT{db: memdb}
+
+	// Write 100 historical witnesses directly to disk (simulating past blocks).
+	for i := 0; i < 100; i++ {
+		h := common.BigToHash(big.NewInt(int64(i + 1)))
+		rawdb.WriteCommitWitness(memdb, h, []byte{byte(i + 1), 0xaa})
+	}
+
+	// Save 80 recent witnesses via SaveCommitWitness; LRU must remain bounded at 64.
+	for i := 100; i < 180; i++ {
+		h := common.BigToHash(big.NewInt(int64(i + 1)))
+		d.SaveCommitWitness(h, []byte{byte(i), 0xbb})
+	}
+	require.Equal(t, commitWitnessCacheSize, d.commitWitnessCache().Len())
+	newest := common.BigToHash(big.NewInt(180))
+	require.True(t, d.commitWitnessCache().Contains(newest))
+
+	// Querying all 100 historical witnesses via GetCommitWitness must serve them
+	// from disk without growing the LRU or evicting hot tip witnesses.
+	for i := 0; i < 100; i++ {
+		h := common.BigToHash(big.NewInt(int64(i + 1)))
+		w := d.GetCommitWitness(h)
+		require.Equal(t, []byte{byte(i + 1), 0xaa}, w)
+	}
+	require.Equal(t, commitWitnessCacheSize, d.commitWitnessCache().Len())
+	require.True(t, d.commitWitnessCache().Contains(newest))
 }

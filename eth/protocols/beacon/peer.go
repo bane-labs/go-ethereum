@@ -190,9 +190,10 @@ func (p *Peer) SendNewBlock(block *types.Block, td *big.Int) error {
 	// Mark all the block hash as known, but ensure we don't overflow our limits
 	p.knownBlocks.Add(block.Hash())
 	return p2p.Send(p.rw, NewBlockMsg, &NewBlockPacket{
-		Block:      block,
-		TD:         td,
-		AccessList: block.AccessList(),
+		Block:         block,
+		TD:            td,
+		AccessList:    block.AccessList(),
+		CommitWitness: block.CommitWitness(),
 	})
 }
 
@@ -416,6 +417,38 @@ func (p *Peer) ReplyPendingPQSidecars(id uint64, sidecars []*PendingPQSidecar) e
 	return p2p.Send(p.rw, PendingPQSidecarsMsg, &PendingPQSidecarsPacket{
 		RequestId:                 id,
 		PendingPQSidecarsResponse: sidecars,
+	})
+}
+
+// RequestCommitWitness requests the ExtraV3 off-header commit witness for hash
+// from a BEACON4+ peer.
+func (p *Peer) RequestCommitWitness(hash common.Hash, sink chan *Response) (*Request, error) {
+	if p.version < BEACON4 {
+		return nil, errProtocolVersionMismatch
+	}
+	id := rand.Uint64()
+	req := &Request{
+		id:       id,
+		sink:     sink,
+		code:     GetCommitWitnessMsg,
+		want:     CommitWitnessMsg,
+		numItems: 1,
+		data: &GetCommitWitnessPacket{
+			RequestId: id,
+			BlockHash: hash,
+		},
+	}
+	if err := p.dispatchRequest(req); err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+// ReplyCommitWitness responds to a GetCommitWitness request.
+func (p *Peer) ReplyCommitWitness(id uint64, witness []byte) error {
+	return p2p.Send(p.rw, CommitWitnessMsg, &CommitWitnessPacket{
+		RequestId: id,
+		Witness:   witness,
 	})
 }
 

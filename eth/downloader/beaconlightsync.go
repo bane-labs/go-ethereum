@@ -10,6 +10,7 @@ import (
 
 	beaconSync "github.com/ethereum/go-ethereum/beacon/impl/synchronizer"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/consensus/dbft/light"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
@@ -285,8 +286,9 @@ func (b *beaconLightSyncer) executeTask(peer *peerConnection, req *beaconLightRe
 		default:
 			res.Done <- nil
 
-			// If there's no new headers to sync
-			if len(metas) < 2 {
+			// If there's no new headers to sync (ExtraV3 requires at least 3 headers
+			// [H_0, H_1, H_2] to certify H_1 via H_2's LastCommit against H_0).
+			if len(metas) < 2 || (len(metas) == 2 && dbftutil.IsExtraV3(headers[1].Extra)) {
 				select {
 				case req.deliver <- &beaconLightResponse{
 					peer:    peer,
@@ -692,7 +694,7 @@ func (b *beaconLightSyncer) processResponse(res *beaconLightResponse) (completed
 	// Try to consume any head headers, validating the boundary conditions
 	for b.scratchSpace[0] != nil {
 		nextResp := b.scratchSpace[0]
-		if len(nextResp.metas) < 2 {
+		if len(nextResp.metas) < 2 || (len(nextResp.metas) == 2 && dbftutil.IsExtraV3(nextResp.headers[1].Extra)) {
 			// Nothing to extend, and wait for a new start signal to recover
 			return true, nil
 		}

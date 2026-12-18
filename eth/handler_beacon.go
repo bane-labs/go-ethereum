@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
@@ -112,6 +114,9 @@ func (h *beaconHandler) Handle(peer *beacon.Peer, packet beacon.Packet) error {
 	case *beacon.PendingPQSidecarsPacket:
 		return h.handlePendingPQSidecars(peer, packet)
 
+	case *beacon.GetCommitWitnessPacket:
+		return h.handleGetCommitWitnessPacket(peer, packet)
+
 	default:
 		return fmt.Errorf("unexpected beacon packet type: %T", packet)
 	}
@@ -145,6 +150,11 @@ func (h *beaconHandler) handleBlockBroadcast(peer *beacon.Peer, packet *beacon.N
 	block := packet.Block
 	if block.Header().BlockAccessListHash != nil {
 		block = block.WithAccessListUnsafe(packet.AccessList)
+	}
+	if len(packet.CommitWitness) > 0 {
+		block = block.WithCommitWitness(packet.CommitWitness)
+	} else if h.chain.Config().IsNeoXPQAMEV(block.Number()) && peer.Version() >= beacon.BEACON4 {
+		return fmt.Errorf("missing CommitWitness for ExtraV3 block %d (%s)", block.NumberU64(), block.Hash())
 	}
 	td := packet.TD
 
@@ -589,4 +599,21 @@ func (h *beaconHandler) handlePendingPQSidecars(peer *beacon.Peer, packet *beaco
 		(*handler)(h).AnnouncePQSidecar(hash)
 	}
 	return nil
+}
+
+func (h *beaconHandler) handleGetCommitWitnessPacket(peer *beacon.Peer, packet *beacon.GetCommitWitnessPacket) error {
+	var w []byte
+	if eng, ok := h.chain.Engine().(interface{ GetCommitWitness(common.Hash) []byte }); ok {
+		w = eng.GetCommitWitness(packet.BlockHash)
+	}
+	// Fallback (analogous to Tendermint LoadBlockCommit): read H's LastCommit from child block H+1.
+	if len(w) == 0 {
+		if hdr := h.chain.GetHeaderByHash(packet.BlockHash); hdr != nil {
+			if next := h.chain.GetHeaderByNumber(hdr.Number.Uint64() + 1); next != nil && next.ParentHash == packet.BlockHash &&
+				dbftutil.IsExtraV3(next.Extra) && len(next.Extra) > dbftutil.HashableExtraV3Len {
+				w = slices.Clone(next.Extra[dbftutil.HashableExtraV3Len:])
+			}
+		}
+	}
+	return peer.ReplyCommitWitness(packet.RequestId, w)
 }

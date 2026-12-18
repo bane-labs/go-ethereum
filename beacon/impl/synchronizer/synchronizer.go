@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -14,6 +15,7 @@ import (
 
 const (
 	maxPendingChain    = 128 // Max number of pending header chains to keep in memory
+	maxExtraV3Tips     = 32  // Max same-height ExtraV3 tip candidates kept until H+1 certifies the real tip
 	ExpectedHeadersNum = 512 // The expected number of headers in extending
 	ScratchSpaceLen    = 128 // The length of the scratch space for light sync
 )
@@ -41,6 +43,7 @@ type completeFn func(block *types.Block) error
 // Choice is a struct to keep track of pending trustful remote heads as potential sync targets.
 type Choice struct {
 	first     *types.Block // The earliest block in this pending chain (its parent hash is the map key).
+	second    *types.Block // The second block in this pending chain (nil if len == 1); required to certify ExtraV3 first.
 	finalized *types.Block // We suppose n-1 as the finalized block, as we've defined in block insertion.
 	latest    *types.Block // The latest received block, but may get reorged by the network.
 }
@@ -51,14 +54,16 @@ type Choice struct {
 // to trigger the EL synchronization on the canonical chain.
 // NOTE: This implementation only supports one-block reorg.
 type Synchronizer struct {
-	trustedHead   *types.Block           // The block believed to be the latest finalized block
-	latestHead    *types.Block           // The block believed to be the latest block
-	pendingChains map[common.Hash]Choice // map of pending sync targets, key is the earliest header
-	lock          sync.RWMutex           // Mutex to protect the synchronizer state
-	syncing       atomic.Bool            // Whether the synchronizer is syncing
-	initialSynced atomic.Bool            // Whether the synchronizer has ever been synced
-	closed        atomic.Bool            // Whether the synchronizer has been closed
-	db            ethdb.KeyValueStore    // The database to store the latest trusted head for beacon sync
+	trustedHead     *types.Block                 // The block believed to be the latest finalized block
+	latestHead      *types.Block                 // The block believed to be the latest block
+	pendingChains   map[common.Hash]Choice       // map of pending sync targets, key is the earliest header
+	extraV3Tips     map[common.Hash]*types.Block // alternative same-height ExtraV3 tip candidates awaiting H+1 LastCommit
+	extraV3TipOrder []common.Hash                // FIFO order for bounding extraV3Tips
+	lock            sync.RWMutex                 // Mutex to protect the synchronizer state
+	syncing         atomic.Bool                  // Whether the synchronizer is syncing
+	initialSynced   atomic.Bool                  // Whether the synchronizer has ever been synced
+	closed          atomic.Bool                  // Whether the synchronizer has been closed
+	db              ethdb.KeyValueStore          // The database to store the latest trusted head for beacon sync
 
 	startCh chan *types.Header // Channel to signal the synchronizer to start
 
@@ -73,6 +78,7 @@ func New(localFinalized *types.Block, lightVerify LightVerifyFn, lightSync Light
 		trustedHead:   localFinalized,
 		latestHead:    localFinalized,
 		pendingChains: make(map[common.Hash]Choice),
+		extraV3Tips:   make(map[common.Hash]*types.Block),
 		startCh:       make(chan *types.Header, 1),
 		lightVerify:   lightVerify,
 		lightSync:     lightSync,
@@ -111,7 +117,67 @@ func (s *Synchronizer) Update(newFinalized *types.Block, newLatest *types.Block)
 	defer s.lock.Unlock()
 	s.trustedHead = newFinalized
 	s.latestHead = newLatest
+	s.clearExtraV3Tips()
 	s.finalize()
+}
+
+func (s *Synchronizer) clearExtraV3Tips() {
+	clear(s.extraV3Tips)
+	s.extraV3TipOrder = s.extraV3TipOrder[:0]
+}
+
+func (s *Synchronizer) recordExtraV3Tip(block *types.Block) {
+	h := block.Hash()
+	if _, exists := s.extraV3Tips[h]; exists {
+		return
+	}
+	if len(s.extraV3TipOrder) >= maxExtraV3Tips {
+		oldest := s.extraV3TipOrder[0]
+		s.extraV3TipOrder = s.extraV3TipOrder[1:]
+		delete(s.extraV3Tips, oldest)
+	}
+	s.extraV3Tips[h] = block
+	s.extraV3TipOrder = append(s.extraV3TipOrder, h)
+}
+
+// verifyExtension verifies current extending parent, including grandparent when
+// available so ExtraV3 LastCommit can be checked against grandparent's NextConsensus.
+func (s *Synchronizer) verifyExtension(grandparent, parent, current *types.Header) bool {
+	if grandparent != nil && grandparent.Hash() != parent.Hash() && parent.ParentHash == grandparent.Hash() {
+		return s.lightVerify([]*types.Header{grandparent, parent, current})
+	}
+	return s.lightVerify([]*types.Header{parent, current})
+}
+
+// verifyChainExtension verifies a pending chain (starting at first, with optional second)
+// extending parent (with optional grandparent). Including second guarantees that for ExtraV3,
+// second's LastCommit(first) is verified against parent's committed ECDSA NextConsensus.
+func (s *Synchronizer) verifyChainExtension(grandparent, parent, first, second *types.Header) bool {
+	if second == nil {
+		return s.verifyExtension(grandparent, parent, first)
+	}
+	if grandparent != nil && grandparent.Hash() != parent.Hash() && parent.ParentHash == grandparent.Hash() {
+		return s.lightVerify([]*types.Header{grandparent, parent, first, second})
+	}
+	return s.lightVerify([]*types.Header{parent, first, second})
+}
+
+// validPendingExtraV3Link checks structural validity when extending an unanchored
+// 1-block pending chain to 2 blocks before its parent anchor is known. Such chains
+// are never promoted to trustedHead/latestHead until verified against a trusted anchor.
+func validPendingExtraV3Link(parent, current *types.Header) bool {
+	if current.ParentHash != parent.Hash() ||
+		current.Number.Uint64() != parent.Number.Uint64()+1 ||
+		current.Time < parent.Time {
+		return false
+	}
+	extra := dbftutil.Extra(current.Extra)
+	v, err := extra.ParseVersion()
+	if err != nil || v != dbftutil.ExtraV3 || extra.SignatureScheme() != dbftutil.ExtraV3ECDSAScheme {
+		return false
+	}
+	extraNC := common.BytesToHash(extra[dbftutil.ExtraVersionLen+dbftutil.ExtraV3SignatureSchemeLen : dbftutil.HashableExtraV3Len])
+	return current.MixDigest != (common.Hash{}) && extraNC == current.MixDigest
 }
 
 // NotifyNewHead adds a new head to the untrusted chain map, and tries to extend
@@ -135,6 +201,32 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 		if block.Hash() == s.latestHead.Hash() {
 			return nil
 		}
+		// ExtraV3 tips do not carry their own Commit signatures, so a spoofed tip
+		// could arrive before the real tip and occupy latestHead. Never overwrite
+		// latestHead directly, but retain valid same-height ExtraV3 alternatives so
+		// H+1's LastCommit can cryptographically certify and promote the real tip.
+		if dbftutil.IsExtraV3(block.Extra()) || dbftutil.IsExtraV3(s.latestHead.Extra()) {
+			if dbftutil.IsExtraV3(block.Extra()) && dbftutil.IsExtraV3(s.latestHead.Extra()) && block.ParentHash() == s.trustedHead.Hash() {
+				// If a child already arrived out of order, verify and promote immediately.
+				if choice, ok := s.pendingChains[block.Hash()]; ok {
+					if s.verifyExtension(s.trustedHead.Header(), block.Header(), choice.first.Header()) {
+						delete(s.pendingChains, block.Hash())
+						if choice.latest.NumberU64() > choice.finalized.NumberU64() {
+							s.trustedHead = choice.finalized
+							s.latestHead = choice.latest
+						} else {
+							s.trustedHead = block
+							s.latestHead = choice.first
+						}
+						s.clearExtraV3Tips()
+						s.finalize()
+						return s.complete(s.trustedHead)
+					}
+				}
+				s.recordExtraV3Tip(block)
+			}
+			return nil
+		}
 		// If the new block reorgs the latest head, then update.
 		if !s.lightVerify([]*types.Header{s.trustedHead.Header(), block.Header()}) {
 			return errInvalidLightHeader
@@ -147,13 +239,33 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 	if block.NumberU64() == s.latestHead.NumberU64()+1 {
 		// If the new head extends the light chain, then update the trusted header.
 		if block.ParentHash() == s.latestHead.Hash() {
-			if !s.lightVerify([]*types.Header{s.latestHead.Header(), block.Header()}) {
-				return errInvalidLightHeader
+			// A single ExtraV3 block cannot be certified without its child's LastCommit when
+			// trustedHead == latestHead (startup/genesis) or on the pre-V3 -> ExtraV3 transition;
+			// buffer it in pendingChains until the next ExtraV3 block arrives.
+			isTransitionV3 := dbftutil.IsExtraV3(block.Extra()) && !dbftutil.IsExtraV3(s.latestHead.Extra())
+			if (s.trustedHead.Hash() != s.latestHead.Hash() || !dbftutil.IsExtraV3(block.Extra())) && !isTransitionV3 {
+				if !s.verifyExtension(s.trustedHead.Header(), s.latestHead.Header(), block.Header()) {
+					return errInvalidLightHeader
+				}
+				s.trustedHead = s.latestHead
+				s.latestHead = block
+				s.clearExtraV3Tips()
+				s.finalize()
+				return s.complete(s.trustedHead)
 			}
-			s.trustedHead = s.latestHead
-			s.latestHead = block
-			s.finalize()
-			return s.complete(s.trustedHead)
+		} else if dbftutil.IsExtraV3(block.Extra()) {
+			// Check whether block certifies an alternative same-height ExtraV3 tip
+			// (defeating uncertified tip lock-out when a spoofed tip arrived first).
+			if altParent, ok := s.extraV3Tips[block.ParentHash()]; ok {
+				if !s.verifyExtension(s.trustedHead.Header(), altParent.Header(), block.Header()) {
+					return errInvalidLightHeader
+				}
+				s.trustedHead = altParent
+				s.latestHead = block
+				s.clearExtraV3Tips()
+				s.finalize()
+				return s.complete(s.trustedHead)
+			}
 		}
 	}
 	// The new head is also not verifiable by the light chain, then cache it to
@@ -161,8 +273,29 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 	for h, choice := range s.pendingChains {
 		// First see if extend, since for a new pending chain, finalize is the latest.
 		if block.ParentHash() == choice.latest.Hash() {
-			if !s.lightVerify([]*types.Header{choice.latest.Header(), block.Header()}) {
+			if choice.second == nil && dbftutil.IsExtraV3(block.Extra()) {
+				if h == s.latestHead.Hash() {
+					// Anchored directly on latestHead: verify [trustedHead?, latestHead, first, block]
+					// so block's LastCommit(first) is checked against latestHead's NextConsensus.
+					if !s.verifyChainExtension(s.trustedHead.Header(), s.latestHead.Header(), choice.first.Header(), block.Header()) {
+						delete(s.pendingChains, h)
+						return errInvalidLightHeader
+					}
+					delete(s.pendingChains, h)
+					s.trustedHead = choice.first
+					s.latestHead = block
+					s.clearExtraV3Tips()
+					s.finalize()
+					return s.complete(s.trustedHead)
+				}
+				if !validPendingExtraV3Link(choice.latest.Header(), block.Header()) {
+					return errInvalidLightHeader
+				}
+			} else if !s.verifyExtension(choice.finalized.Header(), choice.latest.Header(), block.Header()) {
 				return errInvalidLightHeader
+			}
+			if choice.second == nil {
+				choice.second = block
 			}
 			choice.finalized = choice.latest
 			choice.latest = block
@@ -172,6 +305,9 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 		}
 		// Then check if there is reorg or extend on cached chain choices.
 		if block.ParentHash() == choice.finalized.Hash() {
+			if dbftutil.IsExtraV3(block.Extra()) || dbftutil.IsExtraV3(choice.latest.Extra()) {
+				return nil
+			}
 			if !s.lightVerify([]*types.Header{choice.finalized.Header(), block.Header()}) {
 				return errInvalidLightHeader
 			}
@@ -233,7 +369,20 @@ func (s *Synchronizer) BeaconExtend(verifiedHeaders []*types.Header, finalized *
 		if !ok {
 			continue
 		}
-		if !s.lightVerify([]*types.Header{parentHeader, choice.first.Header()}) {
+		if dbftutil.IsExtraV3(choice.first.Extra()) {
+			// ExtraV3 requires choice.second so LastCommit(choice.first) is verified
+			// against parentHeader's committed ECDSA NextConsensus.
+			if choice.second == nil {
+				if h != latest.Hash() {
+					delete(s.pendingChains, h)
+				}
+				continue
+			}
+			if !s.verifyChainExtension(headerByHash[parentHeader.ParentHash], parentHeader, choice.first.Header(), choice.second.Header()) {
+				delete(s.pendingChains, h)
+				continue
+			}
+		} else if !s.verifyExtension(headerByHash[parentHeader.ParentHash], parentHeader, choice.first.Header()) {
 			delete(s.pendingChains, h)
 			continue
 		}
@@ -253,15 +402,23 @@ func (s *Synchronizer) BeaconExtend(verifiedHeaders []*types.Header, finalized *
 	}
 	s.trustedHead = finalized
 	s.latestHead = latest
+	s.clearExtraV3Tips()
 	s.finalize()
 	log.Info("Beacon trust successfully extended", "head", s.trustedHead.Hash(), "number", s.trustedHead.NumberU64())
 	// If the trust is extended to the latest, or a force signal is received, send the first head signal.
 	if connected || complete {
-		// Here we send the latest head, so that the EL can sync to the latest height instead of n-1.
-		// But when updating, we only send the finalized head, because there're new blocks
-		// and we need to prevent reorg signals. The current EL will restart sync if there's a reorg.
-		// TODO: Use the latest head in all of the signals, and let the EL handle reorgs when it's supported.
-		s.complete(s.latestHead)
+		// ExtraV3 headers do not carry their own Commit signatures (only LastCommit
+		// for their parent), so s.latestHead is uncertified until its child arrives.
+		// Dispatch only the certified s.trustedHead to ForceBlock for ExtraV3.
+		if dbftutil.IsExtraV3(s.latestHead.Extra()) {
+			s.complete(s.trustedHead)
+		} else {
+			// Here we send the latest head, so that the EL can sync to the latest height instead of n-1.
+			// But when updating, we only send the finalized head, because there're new blocks
+			// and we need to prevent reorg signals. The current EL will restart sync if there's a reorg.
+			// TODO: Use the latest head in all of the signals, and let the EL handle reorgs when it's supported.
+			s.complete(s.latestHead)
+		}
 	}
 	// The light sync using this callback should stop depends on the connected result,
 	// but should wait for the close signal to close, so that can be restarted when necessary.
@@ -307,12 +464,23 @@ func (s *Synchronizer) merge(key common.Hash) {
 			return
 		}
 		delete(s.pendingChains, latestHash)
-		if !s.lightVerify([]*types.Header{base.latest.Header(), choice.first.Header()}) {
+		var secondHdr *types.Header
+		if choice.second != nil {
+			secondHdr = choice.second.Header()
+		}
+		if base.second == nil && choice.second == nil && dbftutil.IsExtraV3(choice.first.Extra()) {
+			if !validPendingExtraV3Link(base.latest.Header(), choice.first.Header()) {
+				return
+			}
+		} else if !s.verifyChainExtension(base.finalized.Header(), base.latest.Header(), choice.first.Header(), secondHdr) {
 			return
 		}
 		// Prevent any decreasing.
 		if choice.finalized.NumberU64() <= base.finalized.NumberU64() {
 			return
+		}
+		if base.second == nil {
+			base.second = choice.first
 		}
 		if choice.latest.NumberU64() > choice.finalized.NumberU64() {
 			// If the choice has more than 1 blocks.
@@ -336,9 +504,23 @@ func (s *Synchronizer) finalize() {
 		if !ok {
 			break
 		}
-		delete(s.pendingChains, latestHash)
-		if !s.lightVerify([]*types.Header{s.latestHead.Header(), choice.first.Header()}) {
-			break
+		if dbftutil.IsExtraV3(choice.first.Extra()) {
+			if choice.second == nil && s.trustedHead.Hash() == s.latestHead.Hash() {
+				break
+			}
+			var secondHdr *types.Header
+			if choice.second != nil {
+				secondHdr = choice.second.Header()
+			}
+			delete(s.pendingChains, latestHash)
+			if !s.verifyChainExtension(s.trustedHead.Header(), s.latestHead.Header(), choice.first.Header(), secondHdr) {
+				break
+			}
+		} else {
+			delete(s.pendingChains, latestHash)
+			if !s.verifyExtension(s.trustedHead.Header(), s.latestHead.Header(), choice.first.Header()) {
+				break
+			}
 		}
 		if choice.latest.NumberU64() > choice.finalized.NumberU64() {
 			// If the choice has more than 1 blocks.
