@@ -103,9 +103,10 @@ func (p *NewBlockHashesPacket) Unpack() ([]common.Hash, []uint64) {
 
 // NewBlockPacket is the network packet for the block propagation message.
 type NewBlockPacket struct {
-	Block      *types.Block
-	TD         *big.Int
-	AccessList *bal.BlockAccessList // The accessList in the types.Block will not be encoded, so here we have added it separately.
+	Block         *types.Block
+	TD            *big.Int
+	AccessList    *bal.BlockAccessList // The accessList in the types.Block will not be encoded, so here we have added it separately.
+	CommitWitness []byte               `rlp:"optional"` // Off-header t-of-n ECDSA commit witness for ExtraV3 tip verification.
 }
 
 // NewBlobsRootPacket is the network packet for blobs block hash.

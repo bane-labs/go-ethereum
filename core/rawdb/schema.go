@@ -116,6 +116,7 @@ var (
 	blockBodyPrefix     = []byte("b") // blockBodyPrefix + num (uint64 big endian) + hash -> block body
 	blockReceiptsPrefix = []byte("r") // blockReceiptsPrefix + num (uint64 big endian) + hash -> block receipts
 	accessListPrefix    = []byte("j") // accessListPrefix + num (uint64 big endian) + hash -> block access list
+	commitWitnessPrefix = []byte("W") // commitWitnessPrefix + hash -> ExtraV3 off-header commit witness
 
 	txLookupPrefix        = []byte("l") // txLookupPrefix + hash -> transaction/receipt lookup metadata
 	bloomBitsPrefix       = []byte("B") // bloomBitsPrefix + bit (uint16 big endian) + section (uint64 big endian) + hash -> bloom bits

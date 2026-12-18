@@ -42,6 +42,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
@@ -208,8 +209,12 @@ type DBFT struct {
 	syncingEvents   chan bool
 	syncing         func() bool
 
-	config  *config  // Consensus engine configuration parameters
-	zkFiles *zkFiles // ZK-DKG configuration parameters
+	config  *config        // Consensus engine configuration parameters
+	db      ethdb.Database // Backing chain database for persisting ExtraV3 commit witnesses
+	zkFiles *zkFiles       // ZK-DKG configuration parameters
+
+	commitWitnessMu sync.RWMutex
+	commitWitnesses map[common.Hash][]byte
 
 	signer       common.Address      // Ethereum address of the signing key
 	signFn       SignerFn            // Signer function to authorize hashes with
@@ -311,7 +316,7 @@ type zkFiles struct {
 
 // New creates a DBFT proof-of-authority consensus engine with the initial
 // signers set to the ones provided by the user.
-func New(chainCfg *params.ChainConfig, _ ethdb.Database) (*DBFT, error) {
+func New(chainCfg *params.ChainConfig, db ethdb.Database) (*DBFT, error) {
 	cfg := &config{
 		DBFTConfig:            chainCfg.DBFT,
 		dkgEnablingHeight:     -1,
@@ -338,8 +343,10 @@ func New(chainCfg *params.ChainConfig, _ ethdb.Database) (*DBFT, error) {
 		cfg.antiMEVEnablingHeight = chainCfg.NeoXAMEVBlock.Int64()
 	}
 	c := &DBFT{
-		config:       cfg,
-		signerConfig: types.LatestSigner(chainCfg),
+		config:          cfg,
+		db:              db,
+		commitWitnesses: make(map[common.Hash][]byte),
+		signerConfig:    types.LatestSigner(chainCfg),
 
 		messages:        make(chan Payload, msgsChCap),
 		blobEvents:      make(chan []common.Hash, blobSubCap),
@@ -534,9 +541,20 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 		return fmt.Errorf("failed to construct block witness: %w", err)
 	}
 	header := types.CopyHeader(dbftBlock.header)
-	header.Extra = append(header.Extra, witness...) // Extra version isn't changed, validators addresses and signatures are added.
+	isV3 := len(header.Extra) >= dbftutil.ExtraVersionLen && dbftutil.Extra(header.Extra).Version() == dbftutil.ExtraV3
+	if !isV3 {
+		header.Extra = append(header.Extra, witness...) // Extra version isn't changed, validators addresses and signatures are added.
+	}
 	state := dbftBlock.state.Copy()
 	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: dbftBlock.transactions, Uncles: nil, Withdrawals: dbftBlock.withdrawals})
+	if isV3 {
+		// ExtraV3 keeps header.Extra immutable after Commit so BlockHash(H) is
+		// 100% deterministic across all validators regardless of Commit order.
+		// Attach the Commit witness off-header for tip verification and persist
+		// it for embedding as LastCommit in block H+1.
+		block = block.WithCommitWitness(witness)
+		c.SaveCommitWitness(block.Hash(), witness)
+	}
 
 	// Attach the computed block access list so it gets persisted alongside the
 	// block. The validator has already verified the hash matches the header.
@@ -626,10 +644,18 @@ func (c *DBFT) newBlockFromContextCb(ctx *dbft.Context[common.Hash, *types.Trans
 	h := ethBlock.Header()
 	h.GasUsed = pre.finalGASUsed
 	multisig, threshold := c.getNextConsensus(h, pre.finalState)
-	// treshold may be empty if some error occurs during calculation. Don't
-	// check it, we always have multisig as a backup scheme.
-	h.MixDigest = threshold
-	h.Extra = append(h.Extra[:dbftutil.ExtraVersionLen+dbftutil.ExtraV1SignatureSchemeLen], multisig.Bytes()...)
+	if len(h.Extra) >= dbftutil.HashableExtraV3Len && dbftutil.Extra(h.Extra).Version() == dbftutil.ExtraV3 {
+		// ExtraV3: update NextConsensus in place while preserving LastCommit(H-1).
+		h.MixDigest = multisig
+		extraCopy := slices.Clone(h.Extra)
+		copy(extraCopy[dbftutil.ExtraVersionLen:dbftutil.HashableExtraV3Len], multisig.Bytes())
+		h.Extra = extraCopy
+	} else {
+		// treshold may be empty if some error occurs during calculation. Don't
+		// check it, we always have multisig as a backup scheme.
+		h.MixDigest = threshold
+		h.Extra = append(h.Extra[:dbftutil.ExtraVersionLen+dbftutil.ExtraV1SignatureSchemeLen], multisig.Bytes()...)
+	}
 
 	// Update state root, transactions root, receipts hash and bloom.
 	body := types.Body{Transactions: pre.finalTransactions, Withdrawals: ethBlock.Withdrawals()}
@@ -733,16 +759,37 @@ func (c *DBFT) newPrepareRequestCb(ts uint64, nonce uint64, txs []*types.Transac
 	header := ethBlock.Header()
 	header.GasUsed = result.GasUsed
 	multisig, threshold := c.getNextConsensus(header, state)
-	if c.chain.Config().IsNeoXAMEV(new(big.Int).Add(header.Number, bigOne)) {
-		header.MixDigest = threshold
-	} else {
+	if c.chain.Config().IsNeoXPQAMEV(header.Number) {
 		header.MixDigest = multisig
-	}
+		var lastCommit []byte
+		if header.Number.Sign() > 0 {
+			parent := c.chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+			if parent != nil && len(parent.Extra) >= dbftutil.ExtraVersionLen && dbftutil.Extra(parent.Extra).Version() == dbftutil.ExtraV3 {
+				lastCommit = c.GetCommitWitness(header.ParentHash)
+				if len(lastCommit) == 0 {
+					log.Warn("Missing commit witness for ExtraV3 parent block when building PrepareRequest",
+						"height", header.Number.Uint64(),
+						"parent", header.ParentHash)
+				}
+			}
+		}
+		extra := make([]byte, dbftutil.HashableExtraV3Len+len(lastCommit))
+		extra[0] = byte(dbftutil.ExtraV3)
+		copy(extra[dbftutil.ExtraVersionLen:dbftutil.HashableExtraV3Len], multisig.Bytes())
+		copy(extra[dbftutil.HashableExtraV3Len:], lastCommit)
+		header.Extra = extra
+	} else {
+		if c.chain.Config().IsNeoXAMEV(new(big.Int).Add(header.Number, bigOne)) {
+			header.MixDigest = threshold
+		} else {
+			header.MixDigest = multisig
+		}
 
-	// Enforce V1 signing scheme startign from NeoXAMEV+1 height to be able to
-	// use block signature fallback mechanism starting from NeoXAMEV height.
-	if c.chain.Config().IsNeoXAMEV(new(big.Int).Add(header.Number, bigOne)) {
-		header.Extra = append(header.Extra[:dbftutil.ExtraVersionLen+dbftutil.ExtraV1SignatureSchemeLen], multisig.Bytes()...)
+		// Enforce V1 signing scheme startign from NeoXAMEV+1 height to be able to
+		// use block signature fallback mechanism starting from NeoXAMEV height.
+		if c.chain.Config().IsNeoXAMEV(new(big.Int).Add(header.Number, bigOne)) {
+			header.Extra = append(header.Extra[:dbftutil.ExtraVersionLen+dbftutil.ExtraV1SignatureSchemeLen], multisig.Bytes()...)
+		}
 	}
 
 	// Update state root, transactions root, receipts hash and bloom.
@@ -824,10 +871,10 @@ func (c *DBFT) verifyCommitCb(p dbft.ConsensusPayload[common.Hash, *types.Transa
 		isAMEV      = c.chain.Config().IsNeoXAMEV(h)
 	)
 	switch v {
-	case dbftutil.ExtraV0:
+	case dbftutil.ExtraV0, dbftutil.ExtraV3:
 		expectedLen = crypto.SignatureLength
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:
-		if c.config.enforceECDSASignatures || c.chain.Config().IsNeoXPQAMEV(h) || (!isAMEV && c.chain.Config().IsNeoXAMEV(new(big.Int).Add(h, bigOne))) {
+		if c.config.enforceECDSASignatures || (!isAMEV && c.chain.Config().IsNeoXAMEV(new(big.Int).Add(h, bigOne))) {
 			expectedLen = crypto.SignatureLength
 		} else {
 			expectedLen = tpke.SignatureShareLen
@@ -873,7 +920,7 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 	extra := dbftutil.Extra(req.SealingProposal.Extra)
 	if c.chain.Config().IsNeoXAMEV(req.SealingProposal.Number) && (extra.Version() == dbftutil.ExtraV1 || extra.Version() == dbftutil.ExtraV2) {
 		var expected = dbftutil.ExtraV1ThresholdScheme
-		if c.config.enforceECDSASignatures || c.chain.Config().IsNeoXPQAMEV(req.SealingProposal.Number) {
+		if c.config.enforceECDSASignatures {
 			expected = dbftutil.ExtraV1ECDSAScheme
 		}
 		if extra.SignatureScheme() != expected {
@@ -882,6 +929,9 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 	}
 
 	if req.SealingProposal.ParentHash != c.lastBlockHash {
+		if len(c.lastBlockExtra) >= dbftutil.ExtraVersionLen && c.lastBlockExtra.Version() == dbftutil.ExtraV3 {
+			return fmt.Errorf("invalid parent hash for ExtraV3 parent block: expected %s, got %s", c.lastBlockHash, req.SealingProposal.ParentHash)
+		}
 		if c.chain.Config().IsNeoXAMEV(new(big.Int).Sub(req.SealingProposal.Number, bigOne)) && c.lastBlockExtra.SignatureScheme() == dbftutil.ExtraV1ThresholdScheme {
 			return fmt.Errorf("invalid parent hash after NeoXAMEV with threshold signing scheme: expected %s, got %s", c.lastBlockHash, req.SealingProposal.ParentHash)
 		}
@@ -933,6 +983,12 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 			"sealhash", req.ParentSealHashV0.String(),
 			"old extra", hex.EncodeToString(oldExtra),
 			"new extra", hex.EncodeToString(req.ParentExtra))
+	}
+
+	if extra.Version() == dbftutil.ExtraV3 {
+		if err := c.verifyExtraV3LastCommit(c.chain, req.SealingProposal, []*types.Header{parentHeader}, parentHeader); err != nil {
+			return fmt.Errorf("invalid ExtraV3 LastCommit in PrepareRequest: %w", err)
+		}
 	}
 
 	c.sealingProposal = req.SealingProposal
@@ -1566,13 +1622,12 @@ func (c *DBFT) getBlockWitness(pub *tpke.PublicKey, block *Block) ([]byte, error
 	}
 
 	switch v := dbftutil.Extra(block.header.Extra).Version(); v {
-	case dbftutil.ExtraV0:
+	case dbftutil.ExtraV0, dbftutil.ExtraV3:
 		return res, nil
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:
-		// Enforce multisignature-based signing scheme for NeoXAMEV-1 height, post-NeoXPQAMEV
-		// Phase 1 blocks, or if enforcing configured.
+		// Enforce multisignature-based signing scheme for NeoXAMEV-1 height or if enforcing configured.
 		cfg := c.chain.Config()
-		if c.config.enforceECDSASignatures || cfg.IsNeoXPQAMEV(block.header.Number) || (cfg.NeoXAMEVBlock != nil && block.header.Number.Cmp(new(big.Int).Sub(cfg.NeoXAMEVBlock, bigOne)) == 0) {
+		if c.config.enforceECDSASignatures || (cfg.NeoXAMEVBlock != nil && block.header.Number.Cmp(new(big.Int).Sub(cfg.NeoXAMEVBlock, bigOne)) == 0) {
 			return res, nil
 		}
 
@@ -1833,6 +1888,7 @@ func (c *DBFT) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 		isEthSig      = cfg.IsNeoXEthSig(header.Number)
 		isV1Extra     = isAMEV || cfg.IsNeoXAMEV(new(big.Int).Add(header.Number, bigOne))
 		isV2Extra     = isEthSig || cfg.IsNeoXEthSig(new(big.Int).Add(header.Number, bigOne))
+		isV3Extra     = cfg.IsNeoXPQAMEV(header.Number)
 		expectedExtra = dbftutil.ExtraV0
 		extra         = dbftutil.Extra(header.Extra)
 	)
@@ -1842,13 +1898,18 @@ func (c *DBFT) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 	if isV2Extra {
 		expectedExtra = dbftutil.ExtraV2
 	}
+	if isV3Extra {
+		expectedExtra = dbftutil.ExtraV3
+	}
 	if v := extra.Version(); v != expectedExtra {
 		return fmt.Errorf("%w: expected %d, got %d", dbftutil.ErrUnexpectedExtraVersion, expectedExtra, v)
 	}
 
 	// Check that extra-data contains hashable part filled.
 	var expectedHashableExtraLen = dbftutil.HashableExtraV0Len
-	if isV1Extra || isV2Extra {
+	if isV3Extra {
+		expectedHashableExtraLen = dbftutil.HashableExtraV3Len
+	} else if isV1Extra || isV2Extra {
 		expectedHashableExtraLen = dbftutil.HashableExtraV1Len
 	}
 	if len(header.Extra) < expectedHashableExtraLen {
@@ -1861,28 +1922,46 @@ func (c *DBFT) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 			m        = crypto.GetBFTHonestNodeCount(n)
 			expected int
 		)
-		if isV1Extra || isV2Extra {
-			if (!isAMEV || cfg.IsNeoXPQAMEV(header.Number)) && extra.SignatureScheme() != dbftutil.ExtraV1ECDSAScheme {
-				return fmt.Errorf("%w for block %v: expected %d, got %d", dbftutil.ErrUnexpectedBlockSignatureScheme, header.Number, dbftutil.ExtraV1ECDSAScheme, extra.SignatureScheme())
+		if isV3Extra {
+			if header.MixDigest == (common.Hash{}) {
+				return errInvalidMixDigest
 			}
-			switch ss := extra.SignatureScheme(); ss {
-			case dbftutil.ExtraV1ECDSAScheme:
-				expected = dbftutil.HashableExtraV1Len + m*crypto.SignatureLength + n*common.AddressLength
-			case dbftutil.ExtraV1ThresholdScheme:
-				expected = dbftutil.HashableExtraV1Len + tpke.PublicKeyLen + tpke.SignatureLen
-			default:
-				return fmt.Errorf("%w: %d", dbftutil.ErrUnexpectedBlockSignatureScheme, ss)
+			nc, err := extra.NextConsensusV3()
+			if err != nil {
+				return fmt.Errorf("invalid ExtraV3 NextConsensus: %w", err)
+			}
+			if header.MixDigest != nc {
+				return fmt.Errorf("inconsistent ExtraV3 MixDigest and Extra NextConsensus: %s != %s", header.MixDigest, nc)
+			}
+			// Exact ExtraV3 length (33B on genesis / transition block, or 33B + LastCommit
+			// when parent is ExtraV3) is checked in verifyExtraV3LastCommit once parent is resolved.
+			if number == 0 && len(header.Extra) != dbftutil.HashableExtraV3Len {
+				return fmt.Errorf("invalid ExtraV3 genesis extra len: expected %d, got %d", dbftutil.HashableExtraV3Len, len(header.Extra))
 			}
 		} else {
-			expected = dbftutil.HashableExtraV0Len + m*crypto.SignatureLength + n*common.AddressLength
-		}
-		if len(header.Extra) != expected {
-			return fmt.Errorf("invalid extra len: expected %d, got %d: %v", expected, len(header.Extra), header.Extra)
-		}
+			if isV1Extra || isV2Extra {
+				if !isAMEV && extra.SignatureScheme() != dbftutil.ExtraV1ECDSAScheme {
+					return fmt.Errorf("%w for block %v: expected %d, got %d", dbftutil.ErrUnexpectedBlockSignatureScheme, header.Number, dbftutil.ExtraV1ECDSAScheme, extra.SignatureScheme())
+				}
+				switch ss := extra.SignatureScheme(); ss {
+				case dbftutil.ExtraV1ECDSAScheme:
+					expected = dbftutil.HashableExtraV1Len + m*crypto.SignatureLength + n*common.AddressLength
+				case dbftutil.ExtraV1ThresholdScheme:
+					expected = dbftutil.HashableExtraV1Len + tpke.PublicKeyLen + tpke.SignatureLen
+				default:
+					return fmt.Errorf("%w: %d", dbftutil.ErrUnexpectedBlockSignatureScheme, ss)
+				}
+			} else {
+				expected = dbftutil.HashableExtraV0Len + m*crypto.SignatureLength + n*common.AddressLength
+			}
+			if len(header.Extra) != expected {
+				return fmt.Errorf("invalid extra len: expected %d, got %d: %v", expected, len(header.Extra), header.Extra)
+			}
 
-		// Ensure that the mix digest is not zero.
-		if !isV1Extra && !isV2Extra && header.MixDigest == (common.Hash{}) {
-			return errInvalidMixDigest
+			// Ensure that the mix digest is not zero.
+			if !isV1Extra && !isV2Extra && header.MixDigest == (common.Hash{}) {
+				return errInvalidMixDigest
+			}
 		}
 	}
 	// Ensure that the block doesn't contain any uncles which are meaningless in PoA
@@ -2015,7 +2094,7 @@ func (c *DBFT) verifyCascadingFields(chain consensus.ChainHeaderReader, header *
 	if !isSealed {
 		return nil
 	}
-	return c.verifySeal(header, parents, parent)
+	return c.verifySeal(chain, header, parents, parent)
 }
 
 // isInvalidTimestamp reports whether header.Time violates the minimum ordering
@@ -2037,20 +2116,31 @@ func (c *DBFT) VerifyUncles(chain consensus.ChainReader, block *types.Block) err
 // consensus protocol requirements. The method accepts an optional list of parent
 // headers that aren't yet part of the local blockchain to generate the snapshots
 // from.
-func (c *DBFT) verifySeal(header *types.Header, parents []*types.Header, parent *types.Header) error {
+func (c *DBFT) verifySeal(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, parent *types.Header) error {
 	// Verifying the genesis block is not supported
 	number := header.Number.Uint64()
 	if number == 0 {
 		return errUnknownBlock
 	}
 
-	sealHash, err := honestSealHash(header)
-	if err != nil {
-		return fmt.Errorf("failed to calculate hash: %w", err)
-	}
-	err = c.verifyExtra(sealHash, header.Extra, parent.NextConsensus(), parent.Extra)
+	extra := dbftutil.Extra(header.Extra)
+	v, err := extra.ParseVersion()
 	if err != nil {
 		return fmt.Errorf("invalid extra: %w", err)
+	}
+	if v == dbftutil.ExtraV3 {
+		if err := c.verifyExtraV3LastCommit(chain, header, parents, parent); err != nil {
+			return fmt.Errorf("invalid extra: %w", err)
+		}
+	} else {
+		sealHash, err := honestSealHash(header)
+		if err != nil {
+			return fmt.Errorf("failed to calculate hash: %w", err)
+		}
+		err = c.verifyExtra(sealHash, header.Extra, parent.NextConsensus(), parent.Extra)
+		if err != nil {
+			return fmt.Errorf("invalid extra: %w", err)
+		}
 	}
 
 	// Ensure that the difficulty corresponds to the turn-ness of the signer
@@ -2062,6 +2152,163 @@ func (c *DBFT) verifySeal(header *types.Header, parents []*types.Header, parent 
 		if !inturn && header.Difficulty.Cmp(diffNoTurn) != 0 {
 			return errWrongDifficulty
 		}
+	}
+	return nil
+}
+
+// SaveCommitWitness caches an ExtraV3 block's off-header Commit witness in memory
+// and persists it to the chain database so the node can embed it as LastCommit in
+// block H+1 even across restarts.
+func (c *DBFT) SaveCommitWitness(hash common.Hash, witness []byte) {
+	if len(witness) == 0 {
+		return
+	}
+	cp := slices.Clone(witness)
+	c.commitWitnessMu.Lock()
+	if c.commitWitnesses == nil {
+		c.commitWitnesses = make(map[common.Hash][]byte)
+	}
+	if len(c.commitWitnesses) >= 64 {
+		clear(c.commitWitnesses)
+	}
+	c.commitWitnesses[hash] = cp
+	c.commitWitnessMu.Unlock()
+	if c.db != nil {
+		rawdb.WriteCommitWitness(c.db, hash, cp)
+	}
+}
+
+// GetCommitWitness returns the cached or persisted off-header ExtraV3 Commit witness
+// for hash, or nil if unavailable.
+func (c *DBFT) GetCommitWitness(hash common.Hash) []byte {
+	c.commitWitnessMu.RLock()
+	w := c.commitWitnesses[hash]
+	c.commitWitnessMu.RUnlock()
+	if len(w) > 0 {
+		return slices.Clone(w)
+	}
+	if c.db != nil {
+		if persisted := rawdb.ReadCommitWitness(c.db, hash); len(persisted) > 0 {
+			c.commitWitnessMu.Lock()
+			if c.commitWitnesses == nil {
+				c.commitWitnesses = make(map[common.Hash][]byte)
+			}
+			c.commitWitnesses[hash] = slices.Clone(persisted)
+			c.commitWitnessMu.Unlock()
+			return persisted
+		}
+	}
+	return nil
+}
+
+// expectedECDSANextConsensus extracts the expected ECDSA validator-set NextConsensus
+// hash committed by a parent header of any Extra version.
+func expectedECDSANextConsensus(parentNextConsensus common.Hash, parentExtra dbftutil.Extra) (common.Hash, error) {
+	pv, err := parentExtra.ParseVersion()
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("parent: %w", err)
+	}
+	switch pv {
+	case dbftutil.ExtraV0:
+		return parentNextConsensus, nil
+	case dbftutil.ExtraV1, dbftutil.ExtraV2:
+		var offset = dbftutil.ExtraVersionLen + dbftutil.ExtraV1SignatureSchemeLen
+		return common.BytesToHash(parentExtra[offset : offset+common.HashLength]), nil
+	case dbftutil.ExtraV3:
+		return parentExtra.NextConsensusV3()
+	default:
+		return common.Hash{}, fmt.Errorf("%w of parent block: %d", dbftutil.ErrUnexpectedExtraVersion, pv)
+	}
+}
+
+// VerifyCommitWitness verifies an off-header ExtraV3 Commit witness against header
+// and its parent's committed ECDSA NextConsensus hash.
+func (c *DBFT) VerifyCommitWitness(chain consensus.ChainHeaderReader, header *types.Header, witness []byte) error {
+	if header == nil || header.Number == nil || header.Number.Sign() <= 0 {
+		return errUnknownBlock
+	}
+	extra := dbftutil.Extra(header.Extra)
+	v, err := extra.ParseVersion()
+	if err != nil {
+		return err
+	}
+	if v != dbftutil.ExtraV3 {
+		return fmt.Errorf("%w: expected %d, got %d", dbftutil.ErrUnexpectedExtraVersion, dbftutil.ExtraV3, v)
+	}
+	parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+	if parent == nil {
+		return consensus.ErrUnknownAncestor
+	}
+	vals, sigs, err := dbftutil.ParseECDSAWitness(witness, len(c.config.StandByValidators))
+	if err != nil {
+		return fmt.Errorf("failed to parse commit witness: %w", err)
+	}
+	expected, err := expectedECDSANextConsensus(parent.NextConsensus(), parent.Extra)
+	if err != nil {
+		return err
+	}
+	actual := dbftutil.GetNextConsensusHash(vals)
+	if expected != actual {
+		return fmt.Errorf("invalid NextConsensus in commit witness: expected %s, got %s", expected, actual)
+	}
+	sealHash := HonestSealHashV0(header).Bytes()
+	if err := crypto.VerifyMultiBFT(sealHash, vals, sigs); err != nil {
+		return fmt.Errorf("%w: %s", errUnauthorizedSigner, err)
+	}
+	return nil
+}
+
+// verifyExtraV3LastCommit validates ExtraV3's LastCommit section against parent (H-1)
+// and grandparent (H-2). When parent is pre-ExtraV3 (i.e. transition block H == NeoXPQAMEVBlock),
+// LastCommit must be empty because parent is already self-certified.
+func (c *DBFT) verifyExtraV3LastCommit(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, parent *types.Header) error {
+	parentExtra := dbftutil.Extra(parent.Extra)
+	pv, err := parentExtra.ParseVersion()
+	if err != nil {
+		return fmt.Errorf("parent: %w", err)
+	}
+	if pv != dbftutil.ExtraV3 {
+		// Transition block: parent was ExtraV0/V1/V2 (already self-certified), so LastCommit is empty.
+		if len(header.Extra) != dbftutil.HashableExtraV3Len {
+			return fmt.Errorf("invalid ExtraV3 transition extra len: expected %d, got %d", dbftutil.HashableExtraV3Len, len(header.Extra))
+		}
+		return nil
+	}
+
+	// Parent is ExtraV3 -> header.Extra must embed a valid t-of-n ECDSA LastCommit over parent.
+	if parent.Number.Sign() <= 0 {
+		// Parent is an ExtraV3 genesis block (number == 0), which has no grandparent or Commit.
+		if len(header.Extra) != dbftutil.HashableExtraV3Len {
+			return fmt.Errorf("invalid ExtraV3 post-genesis extra len: expected %d, got %d", dbftutil.HashableExtraV3Len, len(header.Extra))
+		}
+		return nil
+	}
+
+	var grandparent *types.Header
+	if len(parents) >= 2 {
+		grandparent = parents[len(parents)-2]
+	} else {
+		grandparent = chain.GetHeader(parent.ParentHash, parent.Number.Uint64()-1)
+	}
+	if grandparent == nil || grandparent.Number.Uint64() != parent.Number.Uint64()-1 || grandparent.Hash() != parent.ParentHash {
+		return consensus.ErrUnknownAncestor
+	}
+
+	vals, sigs, err := dbftutil.Extra(header.Extra).LastCommitSigners(len(c.config.StandByValidators))
+	if err != nil {
+		return fmt.Errorf("failed to retrieve LastCommit from ExtraV3: %w", err)
+	}
+	expected, err := expectedECDSANextConsensus(grandparent.NextConsensus(), grandparent.Extra)
+	if err != nil {
+		return fmt.Errorf("grandparent: %w", err)
+	}
+	actual := dbftutil.GetNextConsensusHash(vals)
+	if expected != actual {
+		return fmt.Errorf("invalid LastCommit NextConsensus: expected %s, got %s", expected, actual)
+	}
+	parentSealHash := HonestSealHashV0(parent).Bytes()
+	if err := crypto.VerifyMultiBFT(parentSealHash, vals, sigs); err != nil {
+		return fmt.Errorf("%w: %s", errUnauthorizedSigner, err)
 	}
 	return nil
 }
@@ -2165,7 +2412,11 @@ func (c *DBFT) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 	// Set proper Extra version based on the proposal height. The rest components of
 	// Header's Extra (validators addresses / global TPKE pub and validators
 	// signatures) are treated as changeable and are not filled in during Prepare.
-	if chain.Config().IsNeoXAMEV(new(big.Int).Add(header.Number, bigOne)) {
+	if chain.Config().IsNeoXPQAMEV(header.Number) {
+		extra := make([]byte, dbftutil.HashableExtraV3Len)
+		extra[0] = byte(dbftutil.ExtraV3)
+		header.Extra = extra
+	} else if chain.Config().IsNeoXAMEV(new(big.Int).Add(header.Number, bigOne)) {
 		var extraVersion dbftutil.ExtraVersion
 		if chain.Config().IsNeoXEthSig(new(big.Int).Add(header.Number, bigOne)) {
 			extraVersion = dbftutil.ExtraV2
@@ -2173,8 +2424,8 @@ func (c *DBFT) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 			extraVersion = dbftutil.ExtraV1
 		}
 		var sigScheme dbftutil.ExtraV1SignatureScheme
-		// Enforce multisignature block signing if we're not at NeoXAMEV yet, or once NeoXPQAMEV Phase 1 is active.
-		if c.config.enforceECDSASignatures || !chain.Config().IsNeoXAMEV(header.Number) || chain.Config().IsNeoXPQAMEV(header.Number) {
+		// Enforce multisignature block signing if we're not at NeoXAMEV yet.
+		if c.config.enforceECDSASignatures || !chain.Config().IsNeoXAMEV(header.Number) {
 			sigScheme = dbftutil.ExtraV1ECDSAScheme
 		} else {
 			sigScheme = dbftutil.ExtraV1ThresholdScheme
@@ -2357,7 +2608,10 @@ func (c *DBFT) waitForNewSealingProposal(desiredHeight uint64, updateContext boo
 		if parent == nil {
 			return fmt.Errorf("can't verify sealing task: failed to get parent from chain: expected %s, got %s", c.lastBlockHash, b.ParentHash())
 		}
-		// Parent hash is constant starting from NeoXAMEV+1 height in case if threshold signature is used by parent.
+		// Parent hash is constant for ExtraV3 and for post-NeoXAMEV threshold-signed parents.
+		if len(parent.Extra) >= dbftutil.ExtraVersionLen && dbftutil.Extra(parent.Extra).Version() == dbftutil.ExtraV3 {
+			return fmt.Errorf("invalid sealing task: parent hash mismatch for ExtraV3 parent: expected %s, got %s", c.lastBlockHash, b.ParentHash())
+		}
 		if c.chain.Config().IsNeoXAMEV(new(big.Int).Sub(b.Number(), bigOne)) && dbftutil.Extra(parent.Extra).SignatureScheme() == dbftutil.ExtraV1ThresholdScheme {
 			return fmt.Errorf("invalid sealing task: parent hash mismatch with NeoXAMEV fork enabled and threshold signature scheme: expected %s, got %s", c.lastBlockHash, b.ParentHash())
 		}
@@ -2605,6 +2859,9 @@ func (c *DBFT) OnPayload(cp *dbftproto.Message) error {
 }
 
 func (c *DBFT) getBlockExtraVersion(height *big.Int) dbftutil.ExtraVersion {
+	if c.chain.Config().IsNeoXPQAMEV(height) {
+		return dbftutil.ExtraV3
+	}
 	if c.chain.Config().IsNeoXEthSig(height) || c.chain.Config().IsNeoXEthSig(new(big.Int).Add(height, bigOne)) {
 		return dbftutil.ExtraV2
 	}
@@ -2843,7 +3100,7 @@ func honestSealHash(header *types.Header) ([]byte, error) {
 		return nil, err
 	}
 	switch v {
-	case dbftutil.ExtraV0:
+	case dbftutil.ExtraV0, dbftutil.ExtraV3:
 		sealHash = HonestSealHashV0(header).Bytes()
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:
 		switch ss := extra.SignatureScheme(); ss {
@@ -2899,6 +3156,8 @@ func EncodeSigHeader(w io.Writer, header *types.Header) {
 		hashableExtraLen = dbftutil.HashableExtraV0Len
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:
 		hashableExtraLen = dbftutil.HashableExtraV1Len
+	case dbftutil.ExtraV3:
+		hashableExtraLen = len(header.Extra)
 	default:
 		panic(fmt.Errorf("%w: %d", dbftutil.ErrUnexpectedExtraVersion, v)) // a dangerous program bug
 	}

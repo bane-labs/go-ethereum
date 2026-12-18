@@ -224,11 +224,12 @@ type Body struct {
 //   - We do not copy body data on access because it would be too expensive. Callers must
 //     not modify it, as the cached body roots rely on it.
 type Block struct {
-	header       *Header
-	uncles       []*Header
-	transactions Transactions
-	withdrawals  Withdrawals
-	accessList   *bal.BlockAccessList
+	header        *Header
+	uncles        []*Header
+	transactions  Transactions
+	withdrawals   Withdrawals
+	accessList    *bal.BlockAccessList
+	commitWitness []byte // Unhashed t-of-n ECDSA commit witness for ExtraV3 tip verification
 
 	// caches
 	hash atomic.Pointer[common.Hash]
@@ -407,6 +408,7 @@ func (b *Block) Uncles() []*Header                { return b.uncles }
 func (b *Block) Transactions() Transactions       { return b.transactions }
 func (b *Block) Withdrawals() Withdrawals         { return b.withdrawals }
 func (b *Block) AccessList() *bal.BlockAccessList { return b.accessList }
+func (b *Block) CommitWitness() []byte            { return b.commitWitness }
 
 func (b *Block) Transaction(hash common.Hash) *Transaction {
 	for _, transaction := range b.transactions {
@@ -581,6 +583,7 @@ func (b *Block) WithSeal(header *Header) *Block {
 		uncles:          b.uncles,
 		withdrawals:     b.withdrawals,
 		accessList:      b.accessList,
+		commitWitness:   b.commitWitness,
 		txHash:          b.txHash,
 		withdrawalsHash: b.withdrawalsHash,
 	}
@@ -590,11 +593,12 @@ func (b *Block) WithSeal(header *Header) *Block {
 // provided body.
 func (b *Block) WithBody(body Body) *Block {
 	block := &Block{
-		header:       b.header,
-		transactions: slices.Clone(body.Transactions),
-		uncles:       slices.Clone(body.Uncles),
-		withdrawals:  slices.Clone(body.Withdrawals),
-		accessList:   b.accessList,
+		header:        b.header,
+		transactions:  slices.Clone(body.Transactions),
+		uncles:        slices.Clone(body.Uncles),
+		withdrawals:   slices.Clone(body.Withdrawals),
+		accessList:    b.accessList,
+		commitWitness: b.commitWitness,
 	}
 	for i := range body.Uncles {
 		block.uncles[i] = CopyHeader(body.Uncles[i])
@@ -617,6 +621,22 @@ func (b *Block) WithAccessListUnsafe(accessList *bal.BlockAccessList) *Block {
 		uncles:          b.uncles,
 		withdrawals:     b.withdrawals,
 		accessList:      accessList,
+		commitWitness:   b.commitWitness,
+		txHash:          b.txHash,
+		withdrawalsHash: b.withdrawalsHash,
+	}
+}
+
+// WithCommitWitness returns a copy of the block carrying an unhashed off-header
+// ExtraV3 commit witness (deep-copied).
+func (b *Block) WithCommitWitness(witness []byte) *Block {
+	return &Block{
+		header:          b.header,
+		transactions:    b.transactions,
+		uncles:          b.uncles,
+		withdrawals:     b.withdrawals,
+		accessList:      b.accessList,
+		commitWitness:   slices.Clone(witness),
 		txHash:          b.txHash,
 		withdrawalsHash: b.withdrawalsHash,
 	}
@@ -625,11 +645,12 @@ func (b *Block) WithAccessListUnsafe(accessList *bal.BlockAccessList) *Block {
 // WithWithdrawals returns a copy of the block containing the given withdrawals.
 func (b *Block) WithWithdrawals(withdrawals []*Withdrawal) *Block {
 	block := &Block{
-		header:       b.header,
-		transactions: b.transactions,
-		uncles:       b.uncles,
-		accessList:   b.accessList,
-		txHash:       b.txHash,
+		header:        b.header,
+		transactions:  b.transactions,
+		uncles:        b.uncles,
+		accessList:    b.accessList,
+		commitWitness: b.commitWitness,
+		txHash:        b.txHash,
 	}
 	if withdrawals != nil {
 		block.withdrawals = make([]*Withdrawal, len(withdrawals))

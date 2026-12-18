@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/beacon/impl/synchronizer"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/dbft/light"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -63,10 +64,26 @@ func (b *Beacon) StartSynchronizer(lightSync synchronizer.LightSyncFn) {
 func (b *Beacon) StartBlockFetcher(broadcastBlock fetcher.BlockBroadcasterFn, dropPeer fetcher.PeerDropFn,
 	blockDataFetcher fetcher.Fetcher) {
 
+	type commitWitnessEngine interface {
+		VerifyCommitWitness(chain consensus.ChainHeaderReader, header *types.Header, witness []byte) error
+		SaveCommitWitness(hash common.Hash, witness []byte)
+	}
+
 	chainReader := fetcher.ChainReader{
 		GetBlock: b.chain.GetBlockByHash,
 		VerifyHeader: func(header *types.Header) error {
 			return b.chain.Engine().VerifyHeader(b.chain, header)
+		},
+		VerifyCommitWitness: func(block *types.Block) error {
+			eng, ok := b.chain.Engine().(commitWitnessEngine)
+			if !ok {
+				return nil
+			}
+			if err := eng.VerifyCommitWitness(b.chain, block.Header(), block.CommitWitness()); err != nil {
+				return err
+			}
+			eng.SaveCommitWitness(block.Hash(), block.CommitWitness())
+			return nil
 		},
 		ChainHeight: func() uint64 {
 			return b.chain.CurrentBlock().Number.Uint64()

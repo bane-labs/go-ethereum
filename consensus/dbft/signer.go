@@ -34,7 +34,7 @@ func (s *Signer) Sign(msg []byte) ([]byte, error) {
 // signBlock signs block RLP bytes using the given extra version and signing scheme.
 func (s *Signer) signBlock(extra dbftutil.Extra, blockRLP []byte) ([]byte, error) {
 	switch v := extra.Version(); v {
-	case dbftutil.ExtraV0:
+	case dbftutil.ExtraV0, dbftutil.ExtraV3:
 		return s.SignFn(accounts.Account{Address: s.Signer}, accounts.MimetypeTextPlain, blockRLP)
 	case dbftutil.ExtraV1, dbftutil.ExtraV2:
 		switch ss := extra.SignatureScheme(); ss {
