@@ -347,6 +347,9 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		config.TxPool.Journal = stack.ResolvePath(config.TxPool.Journal)
 	}
 	legacyPool := legacypool.New(config.TxPool, eth.blockchain)
+	if chainConfig.DBFT != nil {
+		legacyPool.SetPQEnvelopeValidator(eth.validatePQEnvelopeTx)
+	}
 
 	if config.BlobPool.Datadir != "" {
 		config.BlobPool.Datadir = stack.ResolvePath(config.BlobPool.Datadir)
@@ -426,6 +429,9 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	}
 	eth.miner.SetExtra(makeExtraData(config.Miner.ExtraData, chainConfig.DBFT != nil))
 	eth.miner.SetPrioAddresses(config.TxPool.Locals)
+	if chainConfig.DBFT != nil {
+		eth.miner.SetPQEnvelopeValidator(eth.hasValidPQSidecarForTx)
+	}
 
 	eth.APIBackend = &EthAPIBackend{stack.Config().ExtRPCEnabled(), stack.Config().AllowUnprotectedTxs, eth, nil, nil}
 	if eth.APIBackend.allowUnprotectedTxs {
@@ -480,7 +486,8 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		blobCacheFilter = bft.FilterMissingBlob
 	}
 	eth.internalRPC = stack.Attach()
-	eth.beacon = beaconImpl.New(eth, eth.Downloader(), eth.internalRPC, eth.feeRecipient, eth.shouldPreserve, blobCacheFilter)
+	eth.beacon = beaconImpl.New(eth, eth.Downloader(), eth.internalRPC, eth.feeRecipient, eth.shouldPreserve, blobCacheFilter, nil)
+	eth.handler.setPQSidecarVerifier(eth.verifyInboundPQSidecar)
 	eth.handler.connectBeacon(eth.beacon, bft != nil)
 	// Since we have a beacon client, we use it to fetch blobs and forget about the blob pool.
 	eth.filesystem.SetGetBlobFn(func(hash common.Hash) (kzg4844.Blob, kzg4844.Commitment, []kzg4844.Proof, error) {

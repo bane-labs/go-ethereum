@@ -73,9 +73,10 @@ type Miner struct {
 	engine      consensus.Engine
 	txpool      *txpool.TxPool
 	prio        []common.Address // A list of senders to prioritize
-	chain       *core.BlockChain
-	pending     *pending
-	pendingMu   sync.Mutex // Lock protects the pending block
+	chain               *core.BlockChain
+	pending             *pending
+	pendingMu           sync.Mutex // Lock protects the pending block
+	pqEnvelopeValidator func(tx *types.Transaction, from common.Address) error
 }
 
 // New creates a new miner with provided config.
@@ -116,6 +117,14 @@ func (miner *Miner) SetExtra(extra []byte) error {
 func (miner *Miner) SetPrioAddresses(prio []common.Address) {
 	miner.confMu.Lock()
 	miner.prio = prio
+	miner.confMu.Unlock()
+}
+
+// SetPQEnvelopeValidator installs a fast check invoked during block building to
+// ensure V2 PQ Envelope transactions still have their verified PQSidecar cached.
+func (miner *Miner) SetPQEnvelopeValidator(fn func(tx *types.Transaction, from common.Address) error) {
+	miner.confMu.Lock()
+	miner.pqEnvelopeValidator = fn
 	miner.confMu.Unlock()
 }
 

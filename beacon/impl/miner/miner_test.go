@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/clique"
@@ -12,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/pqtpke"
 	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/params"
@@ -252,7 +254,7 @@ func createMiner(t *testing.T) (*Miner, *mockDownloader, func(skipMiner bool)) {
 	shouldPreserve := func(_ *types.Header) bool {
 		return false
 	}
-	miner := New(backend, downloader, &rpc.Client{}, etherbase, shouldPreserve, nil)
+	miner := New(backend, downloader, &rpc.Client{}, etherbase, shouldPreserve, nil, nil)
 	cleanup := func(skipMiner bool) {
 		bc.Stop()
 		engine.Close()
@@ -261,4 +263,56 @@ func createMiner(t *testing.T) (*Miner, *mockDownloader, func(skipMiner bool)) {
 		}
 	}
 	return miner, downloader, cleanup
+}
+
+func TestMinerPQSidecarPoolAndEvents(t *testing.T) {
+	miner, _, cleanup := createMiner(t)
+	defer cleanup(false)
+
+	wantHash := common.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
+	otherHash := common.HexToHash("0x2222222222222222222222222222222222222222222222222222222222222222")
+	miner.pqSidecarFilter = func(hashes []common.Hash) []common.Hash {
+		var out []common.Hash
+		for _, h := range hashes {
+			if h == wantHash {
+				out = append(out, h)
+			}
+		}
+		return out
+	}
+
+	evCh := make(chan []common.Hash, 4)
+	sub := miner.SubscribePQSidecarEvents(evCh)
+	defer sub.Unsubscribe()
+
+	sender := common.HexToAddress("0xabc")
+	added := miner.NotifyPQSidecars([]*antimev.PQSidecarEntry{
+		{Hash: wantHash, Epoch: 1, Sender: sender, Raw: []byte("raw1"), Envelope: &pqtpke.VerifiableEnvelope{}},
+		{Hash: otherHash, Epoch: 1, Sender: sender, Raw: []byte("raw2"), Envelope: &pqtpke.VerifiableEnvelope{}},
+	})
+	if len(added) != 2 {
+		t.Fatalf("expected 2 added sidecars, got %d", len(added))
+	}
+	// Both sidecars must be cached in the pool (needed for mempool/RPC/P2P),
+	// while only the filtered missing hash is forwarded to consensus subscribers.
+	if !miner.HasPQSidecars([]common.Hash{wantHash, otherHash}) {
+		t.Fatal("expected both PQ sidecars to be present in miner cache")
+	}
+	select {
+	case notified := <-evCh:
+		if len(notified) != 1 || notified[0] != wantHash {
+			t.Fatalf("unexpected notified PQ hashes: %v", notified)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for PQ sidecar event")
+	}
+
+	// Evicting removes them from cache.
+	miner.RemovePQSidecars([]common.Hash{wantHash})
+	if miner.HasPQSidecar(wantHash) {
+		t.Fatal("expected wantHash to be removed after RemovePQSidecars")
+	}
+	if !miner.HasPQSidecar(otherHash) {
+		t.Fatal("expected otherHash to remain in cache")
+	}
 }

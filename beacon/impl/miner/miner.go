@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -22,6 +23,9 @@ type ShouldPreserveFn func(header *types.Header) bool
 
 // BlobFilterFn is the type of function to filter blob hashes before they are sent to subscribers.
 type BlobFilterFn func(blobs []common.Hash) []common.Hash
+
+// PQSidecarFilterFn filters newly cached PQ sidecar hashes before notifying subscribers.
+type PQSidecarFilterFn func(hashes []common.Hash) []common.Hash
 
 // Backend wraps all methods required for mining. Only full node is capable
 // to offer all the functions here.
@@ -46,26 +50,35 @@ type Miner struct {
 	startCh    chan struct{}
 	stopCh     chan struct{}
 
-	worker      *worker
-	syncingFeed event.Feed              // Event feed for syncing status changes, a CL notifier as proxy
-	blobFeed    event.Feed              // Event feed for new blob data delivered through CL
-	scope       event.SubscriptionScope // Subscription scope for miner events
+	worker        *worker
+	syncingFeed   event.Feed              // Event feed for syncing status changes, a CL notifier as proxy
+	blobFeed      event.Feed              // Event feed for new blob data delivered through CL
+	pqSidecarFeed event.Feed              // Event feed for new PQ envelope sidecars delivered through CL
+	scope         event.SubscriptionScope // Subscription scope for miner events
 
-	blobFilter BlobFilterFn // Optional filter for blob subscription
+	blobFilter      BlobFilterFn           // Optional filter for blob subscription
+	pqSidecarFilter PQSidecarFilterFn      // Optional filter for PQ sidecar subscription
+	pqSidecarPool   *antimev.PQSidecarPool // Ephemeral in-memory pool of verified PQ envelope sidecars
 
 	wg sync.WaitGroup
 }
 
 func New(eth Backend, downloader Downloader, rpc *rpc.Client, coinbase common.Address,
-	shouldPreserve ShouldPreserveFn, blobFilter BlobFilterFn) *Miner {
+	shouldPreserve ShouldPreserveFn, blobFilter BlobFilterFn, pqSidecarFilter PQSidecarFilterFn) *Miner {
 	miner := &Miner{
-		backend:    eth,
-		downloader: downloader,
-		exitCh:     make(chan struct{}),
-		startCh:    make(chan struct{}),
-		stopCh:     make(chan struct{}),
-		worker:     newWorker(eth, rpc, coinbase, shouldPreserve),
-		blobFilter: blobFilter,
+		backend:         eth,
+		downloader:      downloader,
+		exitCh:          make(chan struct{}),
+		startCh:         make(chan struct{}),
+		stopCh:          make(chan struct{}),
+		worker:          newWorker(eth, rpc, coinbase, shouldPreserve),
+		blobFilter:      blobFilter,
+		pqSidecarFilter: pqSidecarFilter,
+		pqSidecarPool: antimev.NewPQSidecarPool(
+			antimev.DefaultPQSidecarMaxEntries,
+			antimev.DefaultPQSidecarMaxPerAccount,
+			antimev.DefaultPQSidecarTTL,
+		),
 	}
 	miner.wg.Add(1)
 	go miner.update()
@@ -132,6 +145,85 @@ func (miner *Miner) NotifyBlobs(bundle *engine.BlobsBundle) {
 	}
 	miner.blobFeed.Send(hashes)
 	miner.worker.cacheBlobs(hashes, bundle)
+}
+
+// HasPQSidecar reports whether a single PQ envelope sidecar hash is cached.
+func (miner *Miner) HasPQSidecar(hash common.Hash) bool {
+	return miner.pqSidecarPool.Has(hash)
+}
+
+// HasPQSidecars reports whether all given PQ envelope sidecar hashes are cached.
+func (miner *Miner) HasPQSidecars(hashes []common.Hash) bool {
+	for _, h := range hashes {
+		if !miner.pqSidecarPool.Has(h) {
+			return false
+		}
+	}
+	return true
+}
+
+// GetPQSidecar returns a cached verified PQ envelope sidecar entry.
+func (miner *Miner) GetPQSidecar(hash common.Hash) (*antimev.PQSidecarEntry, bool) {
+	return miner.pqSidecarPool.Get(hash)
+}
+
+// CanAcceptPQSidecarAccount checks the per-account unmined PQ sidecar quota.
+func (miner *Miner) CanAcceptPQSidecarAccount(sender common.Address) bool {
+	return miner.pqSidecarPool.CanAcceptAccount(sender)
+}
+
+// NotifyPQSidecar caches a single verified PQ sidecar (e.g. from RPC upload)
+// and notifies consensus subscribers if they are waiting on it.
+func (miner *Miner) NotifyPQSidecar(entry *antimev.PQSidecarEntry) error {
+	if entry == nil {
+		return antimev.ErrInvalidPQEnvelope
+	}
+	if err := miner.pqSidecarPool.Add(entry); err != nil {
+		return err
+	}
+	notify := []common.Hash{entry.Hash}
+	if miner.pqSidecarFilter != nil {
+		notify = miner.pqSidecarFilter(notify)
+	}
+	if len(notify) > 0 {
+		miner.pqSidecarFeed.Send(notify)
+	}
+	return nil
+}
+
+// NotifyPQSidecars caches a batch of verified PQ sidecars received over the
+// beacon P2P protocol and returns the hashes that were newly inserted.
+func (miner *Miner) NotifyPQSidecars(entries []*antimev.PQSidecarEntry) []common.Hash {
+	if len(entries) == 0 {
+		return nil
+	}
+	added := make([]common.Hash, 0, len(entries))
+	for _, entry := range entries {
+		if entry == nil || miner.pqSidecarPool.Has(entry.Hash) {
+			continue
+		}
+		if err := miner.pqSidecarPool.Add(entry); err != nil {
+			log.Debug("Failed to cache inbound PQ sidecar", "hash", entry.Hash, "err", err)
+			continue
+		}
+		added = append(added, entry.Hash)
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	notify := added
+	if miner.pqSidecarFilter != nil {
+		notify = miner.pqSidecarFilter(added)
+	}
+	if len(notify) > 0 {
+		miner.pqSidecarFeed.Send(notify)
+	}
+	return added
+}
+
+// RemovePQSidecars evicts confirmed PQ sidecar entries to release per-account quota.
+func (miner *Miner) RemovePQSidecars(hashes []common.Hash) {
+	miner.pqSidecarPool.RemoveBatch(hashes)
 }
 
 // update keeps track of the downloader events. Please be aware that this is a one shot type of update loop.
@@ -237,4 +329,9 @@ func (miner *Miner) SubscribeSyncingEvents(ch chan<- bool) event.Subscription {
 // SubscribeBlobEvents subscribes to blob events from the miner, should only be used in CL.
 func (miner *Miner) SubscribeBlobEvents(ch chan<- []common.Hash) event.Subscription {
 	return miner.scope.Track(miner.blobFeed.Subscribe(ch))
+}
+
+// SubscribePQSidecarEvents subscribes to PQ sidecar availability events from the miner.
+func (miner *Miner) SubscribePQSidecarEvents(ch chan<- []common.Hash) event.Subscription {
+	return miner.scope.Track(miner.pqSidecarFeed.Subscribe(ch))
 }
