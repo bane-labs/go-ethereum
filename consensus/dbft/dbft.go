@@ -89,6 +89,16 @@ const (
 	// First DKG round setups sharing key, second DKG round setups resharing key, hence resharing
 	// key may be used for decryption starting from the second round.
 	crossEpochDecryptionStartRound = 2
+	// allowedFutureProposalTimeSeconds is the maximum seconds from current time
+	// allowed for an unsealed consensus proposal before backups reject it and
+	// trigger a view change.
+	allowedFutureProposalTimeSeconds = uint64(2)
+	// allowedFutureBlockTimeSeconds is the maximum seconds from current time
+	// allowed for a sealed block before it is considered a future block.
+	// This is strictly larger than allowedFutureProposalTimeSeconds so that
+	// slower minority validators and full nodes can still import blocks
+	// finalized by a 2f+1 quorum under minor clock skew or wall-clock steps.
+	allowedFutureBlockTimeSeconds = uint64(15)
 )
 
 // Various error messages to mark blocks invalid. These should be private to
@@ -1734,8 +1744,14 @@ func (c *DBFT) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 	}
 	number := header.Number.Uint64()
 
-	// Don't waste time checking blocks from the future.
-	if isSealed && header.Time > uint64(time.Now().Unix()) {
+	// Don't waste time checking blocks from the future. Unsealed consensus proposals
+	// use a tighter bound so backups reject significantly future timestamps and
+	// trigger a view change, while sealed blocks allow a wider clock-skew window.
+	allowedFutureTime := allowedFutureProposalTimeSeconds
+	if isSealed {
+		allowedFutureTime = allowedFutureBlockTimeSeconds
+	}
+	if header.Time > uint64(time.Now().Unix())+allowedFutureTime {
 		return consensus.ErrFutureBlock
 	}
 
