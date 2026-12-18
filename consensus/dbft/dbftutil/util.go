@@ -27,6 +27,12 @@ const (
 	// TPKE public key followed by aggregated validators' threshold signature compatible
 	// with Ethereum CL.
 	ExtraV2 ExtraVersion = 0x02
+	// ExtraV3 is the 3-rd version of block's Extra (activated at NeoXPQAMEV).
+	// It stores NextConsensus for H+1 followed by the parent block's LastCommit
+	// (t-of-n ECDSA multisig over H-1, chosen deterministically by H's Primary).
+	// Block H's own Commit signatures are never appended to H's Extra, keeping
+	// BlockHash(H) 100% deterministic across all nodes regardless of Commit order.
+	ExtraV3 ExtraVersion = 0x03
 )
 
 // ExtraV1SignatureScheme is a scheme of block signature (ECDSA multisignature or
@@ -54,6 +60,9 @@ const (
 	// HashableExtraV1Len is the length of hashable part of block extra data for
 	// ExtraV1 and ExtraV2 extra version.
 	HashableExtraV1Len = ExtraVersionLen + ExtraV1SignatureSchemeLen + common.HashLength // signing version byte + fallback NextConsensus address
+	// HashableExtraV3Len is the fixed prefix length of ExtraV3 before LastCommit
+	// (version byte only; NextConsensus lives in header.MixDigest like ExtraV0).
+	HashableExtraV3Len = ExtraVersionLen
 )
 
 var (
@@ -84,6 +93,11 @@ func (e Extra) SignatureScheme() ExtraV1SignatureScheme {
 	return ExtraV1SignatureScheme(e[1])
 }
 
+// IsExtraV3 reports whether extra has the ExtraV3 version prefix.
+func IsExtraV3(extra []byte) bool {
+	return len(extra) >= ExtraVersionLen && Extra(extra).Version() == ExtraV3
+}
+
 // ParseVersion validates the minimum hashable prefix length of Extra and returns its version.
 func (e Extra) ParseVersion() (ExtraVersion, error) {
 	if len(e) < ExtraVersionLen {
@@ -94,6 +108,44 @@ func (e Extra) ParseVersion() (ExtraVersion, error) {
 		return 0, fmt.Errorf("%w: got %d", ErrUnexpectedExtraLen, len(e))
 	}
 	return v, nil
+}
+
+// ParseECDSAWitness parses a packed [vals (n*20B) | sigs (m*65B)] ECDSA BFT witness buffer.
+func ParseECDSAWitness(buf []byte, n int) ([]common.Address, [][]byte, error) {
+	var (
+		m             = crypto.GetBFTHonestNodeCount(n)
+		addrsBytesLen = common.AddressLength * n
+		sigsBytesLen  = crypto.SignatureLength * m
+		addrs         = make([]common.Address, n)
+		sigs          = make([][]byte, m)
+	)
+	if len(buf) != addrsBytesLen+sigsBytesLen {
+		return nil, nil, fmt.Errorf("invalid extra unhashable size: expected %d, got %d", addrsBytesLen+sigsBytesLen, len(buf))
+	}
+	// Recover Ethereum addresses of validators and their signatures, preserve
+	// the order that was specified in the source extra, because validators are
+	// sorted and NextConsensus depends on it.
+	for i := range addrs {
+		addrOffset := i * common.AddressLength
+		copy(addrs[i][:], buf[addrOffset:addrOffset+common.AddressLength])
+	}
+	for i := range sigs {
+		sigOffset := len(buf) - sigsBytesLen + i*crypto.SignatureLength
+		sigs[i] = buf[sigOffset : sigOffset+crypto.SignatureLength]
+	}
+	return addrs, sigs, nil
+}
+
+// LastCommitSigners returns the parent block's validator addresses and ECDSA
+// signatures from ExtraV3's LastCommit section.
+func (e Extra) LastCommitSigners(n int) ([]common.Address, [][]byte, error) {
+	if len(e) < HashableExtraV3Len {
+		return nil, nil, fmt.Errorf("%w: got %d", ErrUnexpectedExtraLen, len(e))
+	}
+	if e.Version() != ExtraV3 {
+		return nil, nil, fmt.Errorf("%w: expected %d, got %d", ErrUnexpectedExtraVersion, ExtraV3, e.Version())
+	}
+	return ParseECDSAWitness(e[HashableExtraV3Len:], n)
 }
 
 // ECDSASigners returns ECDSA multisignature signers and signatures from Extra depending
@@ -111,30 +163,7 @@ func (e Extra) ECDSASigners(n int) ([]common.Address, [][]byte, error) {
 	default:
 		return nil, nil, fmt.Errorf("%w: %d", ErrUnexpectedExtraVersion, e.Version())
 	}
-	// Retrieve the signature from the header extra-data
-	var (
-		m             = crypto.GetBFTHonestNodeCount(n)
-		addrsBytesLen = common.AddressLength * n
-		sigsBytesLen  = crypto.SignatureLength * m
-		addrs         = make([]common.Address, n)
-		sigs          = make([][]byte, m)
-	)
-
-	if len(buf) != addrsBytesLen+sigsBytesLen {
-		return nil, nil, fmt.Errorf("invalid extra unhashable size: expected %d, got %d", addrsBytesLen+sigsBytesLen, len(buf))
-	}
-	// Recover Ethereum addresses of validators and their signatures, preserve
-	// the order that was specified in the source extra, because validators are
-	// sorted and NextConsensus depends on it.
-	for i := range addrs {
-		addrOffset := i * common.AddressLength
-		copy(addrs[i][:], buf[addrOffset:addrOffset+common.AddressLength])
-	}
-	for i := range sigs {
-		sigOffset := len(buf) - sigsBytesLen + i*crypto.SignatureLength
-		sigs[i] = buf[sigOffset : sigOffset+crypto.SignatureLength]
-	}
-	return addrs, sigs, nil
+	return ParseECDSAWitness(buf, n)
 }
 
 // ThresholdSigners returns global public key and threshold signature.

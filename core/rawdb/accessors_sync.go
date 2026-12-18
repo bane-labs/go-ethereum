@@ -17,6 +17,7 @@
 package rawdb
 
 import (
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
@@ -121,5 +122,31 @@ func WriteBeaconSyncTrustedHead(db ethdb.KeyValueWriter, head *types.Block) {
 	}
 	if err := db.Put(beaconSyncTrustedHeadKey, data); err != nil {
 		log.Crit("Failed to store beacon sync trusted head", "err", err)
+	}
+}
+
+// commitWitnessKey = commitWitnessPrefix + hash
+func commitWitnessKey(hash common.Hash) []byte {
+	return append(commitWitnessPrefix, hash.Bytes()...)
+}
+
+// ReadCommitWitness retrieves the persisted off-header ExtraV3 commit witness
+// for the given block hash, or nil if unavailable.
+func ReadCommitWitness(db ethdb.KeyValueReader, hash common.Hash) []byte {
+	data, _ := db.Get(commitWitnessKey(hash))
+	if len(data) == 0 {
+		return nil
+	}
+	return data
+}
+
+// WriteCommitWitness persists the off-header ExtraV3 commit witness for a block
+// so a validator can embed it as LastCommit in block H+1 even after a restart.
+func WriteCommitWitness(db ethdb.KeyValueWriter, hash common.Hash, witness []byte) {
+	if len(witness) == 0 {
+		return
+	}
+	if err := db.Put(commitWitnessKey(hash), witness); err != nil {
+		log.Crit("Failed to store commit witness", "hash", hash, "err", err)
 	}
 }

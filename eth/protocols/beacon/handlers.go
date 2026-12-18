@@ -241,3 +241,27 @@ func handlePendingPQSidecars(backend Backend, msg Decoder, peer *Peer) error {
 	log.Debug("Receive PendingPQSidecars response", "from", peer.id, "requestId", res.RequestId, "sidecars", len(res.PendingPQSidecarsResponse))
 	return backend.Handle(peer, res)
 }
+
+func handleGetCommitWitness(backend Backend, msg Decoder, peer *Peer) error {
+	req := new(GetCommitWitnessPacket)
+	if err := msg.Decode(req); err != nil {
+		return fmt.Errorf("msg %v, decode err: %v", GetCommitWitnessMsg, err)
+	}
+	return backend.Handle(peer, req)
+}
+
+func handleCommitWitness(backend Backend, msg Decoder, peer *Peer) error {
+	res := new(CommitWitnessPacket)
+	if err := msg.Decode(res); err != nil {
+		return fmt.Errorf("%w: message %v: %v", errDecode, msg, err)
+	}
+	if err := peer.tracker.Fulfil(tracker.Response{ID: res.RequestId, MsgCode: CommitWitnessMsg, Size: 1}); err != nil {
+		return fmt.Errorf("CommitWitness: %w", err)
+	}
+	_ = peer.dispatchResponse(&Response{
+		id:   res.RequestId,
+		code: CommitWitnessMsg,
+		Res:  &res.Witness,
+	}, nil)
+	return nil
+}

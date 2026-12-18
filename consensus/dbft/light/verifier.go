@@ -181,6 +181,67 @@ func VerifyHeaders(headers []*types.Header) bool {
 			default:
 				return false
 			}
+		case dbftutil.ExtraV3:
+			if current.MixDigest == (common.Hash{}) {
+				return false
+			}
+			parentExtra := dbftutil.Extra(parent.Extra)
+			pv, err := parentExtra.ParseVersion()
+			if err != nil {
+				return false
+			}
+			if pv != dbftutil.ExtraV3 || parent.Number.Sign() == 0 {
+				if len(extra) != dbftutil.HashableExtraV3Len {
+					return false
+				}
+				continue
+			}
+			var n, f int
+			switch len(extra) - dbftutil.HashableExtraV3Len {
+			case SingleCNAddrSigLen:
+				n, f = 1, 1
+			case FourCNAddrSigLen:
+				n, f = 4, 3
+			case SevenCNAddrSigLen:
+				n, f = 7, 5
+			default:
+				return false
+			}
+			addrBytes := extra[dbftutil.HashableExtraV3Len : dbftutil.HashableExtraV3Len+n*common.AddressLength]
+			sigBytes := extra[dbftutil.HashableExtraV3Len+n*common.AddressLength:]
+			addrs := make([]common.Address, n)
+			for j := range addrs {
+				copy(addrs[j][:], addrBytes[j*common.AddressLength:(j+1)*common.AddressLength])
+			}
+			sigs := make([][]byte, f)
+			for j := range sigs {
+				sigs[j] = sigBytes[j*crypto.SignatureLength : (j+1)*crypto.SignatureLength]
+			}
+			// When grandparent (headers[i-1]) is present in the batch, verify that
+			// LastCommit's validator set matches grandparent's committed NextConsensus.
+			if i >= 1 {
+				grandparent := headers[i-1]
+				gpExtra := dbftutil.Extra(grandparent.Extra)
+				gpv, err := gpExtra.ParseVersion()
+				if err != nil {
+					return false
+				}
+				var expectConsensus common.Hash
+				switch gpv {
+				case dbftutil.ExtraV0, dbftutil.ExtraV3:
+					expectConsensus = grandparent.MixDigest
+				case dbftutil.ExtraV1, dbftutil.ExtraV2:
+					expectConsensus = common.BytesToHash(grandparent.Extra[2 : 2+common.HashLength])
+				default:
+					return false
+				}
+				if common.BytesToHash(crypto.Keccak256(addrBytes)) != expectConsensus {
+					return false
+				}
+			}
+			if !verifyMultiSigs(dbft.HonestSealHashV0(parent).Bytes(), sigs, addrs) {
+				return false
+			}
 		default:
 			return false
 		}

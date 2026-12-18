@@ -1,11 +1,14 @@
 package synchronizer
 
 import (
+	"math/big"
 	"math/rand"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -183,5 +186,43 @@ func TestSynchronizerDisordered(t *testing.T) {
 	}
 	if len(syncer.pendingChains) > 0 {
 		t.Fatalf("pending chain number mismatch, got %d, want %d", len(syncer.pendingChains), 0)
+	}
+}
+
+func TestSynchronizerExtraV3RejectsSameHeightOverwrite(t *testing.T) {
+	makeV3Block := func(parentHash common.Hash, num uint64, diff int64, mixByte byte) *types.Block {
+		return types.NewBlockWithHeader(&types.Header{
+			ParentHash: parentHash,
+			Number:     big.NewInt(int64(num)),
+			Difficulty: big.NewInt(diff),
+			Extra:      []byte{byte(dbftutil.ExtraV3)},
+			MixDigest:  common.Hash{mixByte},
+			Time:       1_700_000_000 + num*2,
+		})
+	}
+
+	b60 := makeV3Block(common.Hash{0x59}, 60, 2, 0xaa)
+	b61Real := makeV3Block(b60.Hash(), 61, 1, 0xbb)  // lower difficulty (noturn)
+	b61Spoof := makeV3Block(b60.Hash(), 61, 2, 0xcc) // higher difficulty spoof at same height
+
+	syncer := New(b60, func(headers []*types.Header) bool { return true }, func(BeaconExtendFn, func(), chan *types.Header) error {
+		return nil
+	}, func(*types.Block) error { return nil }, memorydb.New())
+	defer syncer.Close()
+
+	// Advance latestHead to b61Real (trustedHead stays b60).
+	if err := syncer.NotifyNewHead(b61Real); err != nil {
+		t.Fatalf("NotifyNewHead(b61Real) failed: %v", err)
+	}
+	if syncer.latestHead.Hash() != b61Real.Hash() {
+		t.Fatalf("expected latestHead=%s, got %s", b61Real.Hash(), syncer.latestHead.Hash())
+	}
+
+	// Conflicting same-height ExtraV3 block with higher difficulty must NOT overwrite latestHead.
+	if err := syncer.NotifyNewHead(b61Spoof); err != nil {
+		t.Fatalf("NotifyNewHead(b61Spoof) returned unexpected error: %v", err)
+	}
+	if syncer.latestHead.Hash() != b61Real.Hash() {
+		t.Fatalf("spoofed same-height ExtraV3 block overwrote latestHead: got %s, want %s", syncer.latestHead.Hash(), b61Real.Hash())
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"github.com/ethereum/go-ethereum/beacon/impl/synchronizer"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/consensus/dbft/light"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -58,6 +60,29 @@ func (b *Beacon) StartSynchronizer(lightSync synchronizer.LightSyncFn) {
 	b.synchronizer.Start()
 }
 
+type commitWitnessEngine interface {
+	VerifyCommitWitness(chain consensus.ChainHeaderReader, header *types.Header, witness []byte) error
+	SaveCommitWitness(hash common.Hash, witness []byte)
+}
+
+// verifyAndSaveCommitWitness verifies an ExtraV3 block's off-header CommitWitness
+// (requiring it to be present and valid) and persists it for future LastCommit use.
+func (b *Beacon) verifyAndSaveCommitWitness(block *types.Block) error {
+	header := block.Header()
+	if !dbftutil.IsExtraV3(header.Extra) {
+		return nil
+	}
+	eng, ok := b.chain.Engine().(commitWitnessEngine)
+	if !ok {
+		return nil
+	}
+	if err := eng.VerifyCommitWitness(b.chain, header, block.CommitWitness()); err != nil {
+		return err
+	}
+	eng.SaveCommitWitness(block.Hash(), block.CommitWitness())
+	return nil
+}
+
 // StartBlockFetcher enables the block fetching functionality of the beacon client.
 // This is also a part of initialization, to connect to the protocol layer.
 func (b *Beacon) StartBlockFetcher(broadcastBlock fetcher.BlockBroadcasterFn, dropPeer fetcher.PeerDropFn,
@@ -68,6 +93,7 @@ func (b *Beacon) StartBlockFetcher(broadcastBlock fetcher.BlockBroadcasterFn, dr
 		VerifyHeader: func(header *types.Header) error {
 			return b.chain.Engine().VerifyHeader(b.chain, header)
 		},
+		VerifyCommitWitness: b.verifyAndSaveCommitWitness,
 		ChainHeight: func() uint64 {
 			return b.chain.CurrentBlock().Number.Uint64()
 		},
@@ -148,6 +174,9 @@ func (b *Beacon) InformNewBlock(block *types.Block) error {
 	if block.ParentHash() == b.chain.CurrentBlock().Hash() {
 		err := b.chain.Engine().VerifyHeader(b.chain, block.Header())
 		if err != nil {
+			return err
+		}
+		if err := b.verifyAndSaveCommitWitness(block); err != nil {
 			return err
 		}
 		return b.miner.DispatchBlock(block, true)

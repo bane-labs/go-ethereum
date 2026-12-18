@@ -339,9 +339,10 @@ func (h *handler) connectBeacon(beacon Beacon, enableSync bool) {
 		h.beacon.StartSynchronizer(h.downloader.BeaconLightSync)
 	}
 	h.beacon.StartBlockFetcher(h.BroadcastBlock, h.removePeer, beaconfetch.Fetcher{
-		FetchHeader: h.fetchHeader,
-		FetchBodies: h.fetchBodies,
-		FetchBALs:   h.fetchBALs,
+		FetchHeader:        h.fetchHeader,
+		FetchBodies:        h.fetchBodies,
+		FetchBALs:          h.fetchBALs,
+		FetchCommitWitness: h.fetchCommitWitness,
 	})
 }
 
@@ -788,6 +789,81 @@ func (h *handler) fetchSidecars(id string, hashes []common.Hash, sink chan *beac
 		return nil, errPeerNotRegistered
 	}
 	return peer.RequestBatchBlobs(hashes, sink)
+}
+
+// fetchCommitWitnessFromPeer requests a single ExtraV3 commit witness from peer.
+func fetchCommitWitnessFromPeer(peer *beaconPeer, hash common.Hash, timeout time.Duration, cancel <-chan struct{}) ([]byte, error) {
+	resCh := make(chan *beaconproto.Response)
+	req, err := peer.RequestCommitWitness(hash, resCh)
+	if err != nil {
+		return nil, err
+	}
+	defer req.Close()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-cancel:
+		return nil, errors.New("commit witness fetch canceled")
+	case <-timer.C:
+		return nil, fmt.Errorf("commit witness fetch timed out from peer %s", peer.ID())
+	case res := <-resCh:
+		res.Done <- nil
+		return *res.Res.(*[]byte), nil
+	}
+}
+
+// fetchCommitWitness retrieves the ExtraV3 off-header commit witness for hash
+// from a specific BEACON4 peer.
+func (h *handler) fetchCommitWitness(id string, hash common.Hash) ([]byte, error) {
+	peer := h.peers.beacon(id)
+	if peer == nil {
+		return nil, errPeerNotRegistered
+	}
+	return fetchCommitWitnessFromPeer(peer, hash, 5*time.Second, nil)
+}
+
+// FetchCommitWitnessFromPeers queries connected BEACON4 peers in parallel for
+// the ExtraV3 off-header commit witness of hash, returning the first witness
+// accepted by verify (if non-nil).
+func (h *handler) FetchCommitWitnessFromPeers(hash common.Hash, verify func([]byte) bool) []byte {
+	var targets []*beaconPeer
+	for _, p := range h.peers.allBeacons() {
+		if p.Version() >= beaconproto.BEACON4 {
+			targets = append(targets, p)
+			if len(targets) == 4 {
+				break
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	cancel := make(chan struct{})
+	defer close(cancel)
+	resultCh := make(chan []byte, len(targets))
+	for _, p := range targets {
+		go func(peer *beaconPeer) {
+			w, _ := fetchCommitWitnessFromPeer(peer, hash, 1500*time.Millisecond, cancel)
+			resultCh <- w
+		}(p)
+	}
+
+	overall := time.NewTimer(2 * time.Second)
+	defer overall.Stop()
+	for range targets {
+		select {
+		case <-overall.C:
+			return nil
+		case w := <-resultCh:
+			if len(w) > 0 && (verify == nil || verify(w)) {
+				return w
+			}
+		}
+	}
+	return nil
 }
 
 // BroadcastTransactions will propagate a batch of transactions

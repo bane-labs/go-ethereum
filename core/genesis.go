@@ -532,13 +532,17 @@ func (g *Genesis) toBlockWithRoot(root common.Hash) *types.Block {
 			m = crypto.GetBFTHonestNodeCount(n)
 		)
 		if len(g.ExtraData) == 0 {
-			extra := make([]byte, dbftutil.HashableExtraV0Len+n*common.AddressLength+m*crypto.SignatureLength)
-			extra[0] = byte(dbftutil.ExtraV0)
-			for i, v := range sb[:n] {
-				offset := dbftutil.HashableExtraV0Len + i*common.AddressLength
-				copy(extra[offset:offset+common.AddressLength], v.Bytes())
+			if g.Config.IsNeoXPQAMEV(big.NewInt(int64(g.Number))) {
+				head.Extra = []byte{byte(dbftutil.ExtraV3)}
+			} else {
+				extra := make([]byte, dbftutil.HashableExtraV0Len+n*common.AddressLength+m*crypto.SignatureLength)
+				extra[0] = byte(dbftutil.ExtraV0)
+				for i, v := range sb[:n] {
+					offset := dbftutil.HashableExtraV0Len + i*common.AddressLength
+					copy(extra[offset:offset+common.AddressLength], v.Bytes())
+				}
+				head.Extra = extra
 			}
-			head.Extra = extra
 		}
 		if g.Mixhash == (common.Hash{}) {
 			head.MixDigest = dbftutil.GetNextConsensusHash(sb[:n])
@@ -648,6 +652,13 @@ func (g *Genesis) Commit(db ethdb.Database, triedb *triedb.Database, tracer *tra
 				}
 			default:
 				return nil, fmt.Errorf("can't validate Extra genesis field: unexpected signature scheme: %d", extra[1])
+			}
+		case byte(dbftutil.ExtraV3):
+			if len(extra) != dbftutil.HashableExtraV3Len {
+				return nil, fmt.Errorf("can't validate ExtraV3 genesis field: expected len %d, got %d", dbftutil.HashableExtraV3Len, len(extra))
+			}
+			if block.MixDigest() == (common.Hash{}) {
+				return nil, errors.New("inconsistent MixHash (NextConsensus) genesis block setting: empty")
 			}
 		default:
 			return nil, fmt.Errorf("can't validate Extra genesis field: unexpected Extra version: %d", extra[0])

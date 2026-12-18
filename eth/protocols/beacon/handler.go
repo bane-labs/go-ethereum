@@ -111,6 +111,8 @@ var beacon4 = map[uint64]msgHandler{
 	NewPQSidecarHashesMsg:   handleNewPQSidecarHashes,
 	GetPendingPQSidecarsMsg: handleGetPendingPQSidecars,
 	PendingPQSidecarsMsg:    handlePendingPQSidecars,
+	GetCommitWitnessMsg:     handleGetCommitWitness,
+	CommitWitnessMsg:        handleCommitWitness,
 }
 
 // handleMessage is invoked whenever an inbound message is received from a

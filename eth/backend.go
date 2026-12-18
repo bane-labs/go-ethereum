@@ -466,6 +466,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		bft.WithBroadcast(eth.dbftSrv.BroadcastMessage)
 		bft.WithRequestBlobs(eth.handler.RequestCachedBlobs)
 		bft.WithRequestPQSidecars(eth.handler.RequestCachedPQSidecars)
+		bft.WithFetchCommitWitness(eth.handler.FetchCommitWitnessFromPeers)
 		err := bft.WithLogLevel(config.DBFTLogLevel)
 		if err != nil {
 			return nil, err

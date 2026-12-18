@@ -16,6 +16,7 @@ type pqSidecarTestBackend struct {
 	announced chan []common.Hash
 	received  chan []*PendingPQSidecar
 	store     map[common.Hash]*PendingPQSidecar
+	witnesses map[common.Hash][]byte
 }
 
 func (b *pqSidecarTestBackend) RunPeer(peer *Peer, handler Handler) error {
@@ -48,6 +49,8 @@ func (b *pqSidecarTestBackend) Handle(peer *Peer, packet Packet) error {
 		default:
 		}
 		return nil
+	case *GetCommitWitnessPacket:
+		return peer.ReplyCommitWitness(pkt.RequestId, b.witnesses[pkt.BlockHash])
 	default:
 		return fmt.Errorf("unexpected beacon packet type: %T", packet)
 	}
@@ -132,5 +135,71 @@ func TestPQSidecarRejectedOnBeacon3(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for BEACON3 peer to reject PQ message")
+	}
+}
+
+func TestCommitWitnessBeacon4Roundtrip(t *testing.T) {
+	t.Parallel()
+
+	hashHit := common.HexToHash("0x1111")
+	hashMiss := common.HexToHash("0x2222")
+	wantWitness := bytes.Repeat([]byte{0xab}, 465)
+
+	backend := &pqSidecarTestBackend{
+		announced: make(chan []common.Hash, 1),
+		received:  make(chan []*PendingPQSidecar, 1),
+		store:     map[common.Hash]*PendingPQSidecar{},
+		witnesses: map[common.Hash][]byte{hashHit: wantWitness},
+	}
+
+	peer, errc := newTestPeer("cw-peer", BEACON4, backend)
+	defer peer.close()
+
+	// 1. Inbound GetCommitWitness -> hit returns witness, miss returns empty slice.
+	if err := p2p.Send(peer.app, GetCommitWitnessMsg, &GetCommitWitnessPacket{RequestId: 42, BlockHash: hashHit}); err != nil {
+		t.Fatalf("send GetCommitWitnessMsg: %v", err)
+	}
+	if err := p2p.ExpectMsg(peer.app, CommitWitnessMsg, &CommitWitnessPacket{RequestId: 42, Witness: wantWitness}); err != nil {
+		t.Fatalf("CommitWitness hit mismatch: %v", err)
+	}
+	if err := p2p.Send(peer.app, GetCommitWitnessMsg, &GetCommitWitnessPacket{RequestId: 43, BlockHash: hashMiss}); err != nil {
+		t.Fatalf("send GetCommitWitnessMsg miss: %v", err)
+	}
+	if err := p2p.ExpectMsg(peer.app, CommitWitnessMsg, &CommitWitnessPacket{RequestId: 43}); err != nil {
+		t.Fatalf("CommitWitness miss mismatch: %v", err)
+	}
+
+	// 2. Outbound RequestCommitWitness -> dispatcher delivers decoded witness bytes.
+	go func() {
+		msg, err := peer.app.ReadMsg()
+		if err != nil {
+			return
+		}
+		defer msg.Discard()
+		var pkt GetCommitWitnessPacket
+		if err := msg.Decode(&pkt); err != nil {
+			return
+		}
+		_ = p2p.Send(peer.app, CommitWitnessMsg, &CommitWitnessPacket{RequestId: pkt.RequestId, Witness: wantWitness})
+	}()
+
+	sink := make(chan *Response, 1)
+	req, err := peer.RequestCommitWitness(hashHit, sink)
+	if err != nil {
+		t.Fatalf("RequestCommitWitness: %v", err)
+	}
+	defer req.Close()
+
+	select {
+	case res := <-sink:
+		res.Done <- nil
+		got := *res.Res.(*[]byte)
+		if !bytes.Equal(got, wantWitness) {
+			t.Fatalf("unexpected dispatched witness: len=%d", len(got))
+		}
+	case err := <-errc:
+		t.Fatalf("peer failed unexpectedly: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for CommitWitness response")
 	}
 }

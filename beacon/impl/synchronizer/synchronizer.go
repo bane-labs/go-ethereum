@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -114,6 +115,15 @@ func (s *Synchronizer) Update(newFinalized *types.Block, newLatest *types.Block)
 	s.finalize()
 }
 
+// verifyExtension verifies current extending parent, including grandparent when
+// available so ExtraV3 LastCommit can be checked against grandparent's NextConsensus.
+func (s *Synchronizer) verifyExtension(grandparent, parent, current *types.Header) bool {
+	if grandparent != nil && grandparent.Hash() != parent.Hash() && parent.ParentHash == grandparent.Hash() {
+		return s.lightVerify([]*types.Header{grandparent, parent, current})
+	}
+	return s.lightVerify([]*types.Header{parent, current})
+}
+
 // NotifyNewHead adds a new head to the untrusted chain map, and tries to extend
 // the header chain if possible. If the new head block extends the trusted header
 // chain, then send it to the EL as sync target.
@@ -135,6 +145,13 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 		if block.Hash() == s.latestHead.Hash() {
 			return nil
 		}
+		// ExtraV3 block hashes are deterministic (zero single-block reorgs), and a
+		// 2-header check cannot verify block's own Commit signatures without H+1.
+		// Ignore conflicting same-height ExtraV3 candidates so a spoofed tip cannot
+		// overwrite latestHead.
+		if dbftutil.IsExtraV3(block.Extra()) || dbftutil.IsExtraV3(s.latestHead.Extra()) {
+			return nil
+		}
 		// If the new block reorgs the latest head, then update.
 		if !s.lightVerify([]*types.Header{s.trustedHead.Header(), block.Header()}) {
 			return errInvalidLightHeader
@@ -147,7 +164,7 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 	if block.NumberU64() == s.latestHead.NumberU64()+1 {
 		// If the new head extends the light chain, then update the trusted header.
 		if block.ParentHash() == s.latestHead.Hash() {
-			if !s.lightVerify([]*types.Header{s.latestHead.Header(), block.Header()}) {
+			if !s.verifyExtension(s.trustedHead.Header(), s.latestHead.Header(), block.Header()) {
 				return errInvalidLightHeader
 			}
 			s.trustedHead = s.latestHead
@@ -161,7 +178,7 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 	for h, choice := range s.pendingChains {
 		// First see if extend, since for a new pending chain, finalize is the latest.
 		if block.ParentHash() == choice.latest.Hash() {
-			if !s.lightVerify([]*types.Header{choice.latest.Header(), block.Header()}) {
+			if !s.verifyExtension(choice.finalized.Header(), choice.latest.Header(), block.Header()) {
 				return errInvalidLightHeader
 			}
 			choice.finalized = choice.latest
@@ -172,6 +189,9 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 		}
 		// Then check if there is reorg or extend on cached chain choices.
 		if block.ParentHash() == choice.finalized.Hash() {
+			if dbftutil.IsExtraV3(block.Extra()) || dbftutil.IsExtraV3(choice.latest.Extra()) {
+				return nil
+			}
 			if !s.lightVerify([]*types.Header{choice.finalized.Header(), block.Header()}) {
 				return errInvalidLightHeader
 			}
@@ -233,7 +253,7 @@ func (s *Synchronizer) BeaconExtend(verifiedHeaders []*types.Header, finalized *
 		if !ok {
 			continue
 		}
-		if !s.lightVerify([]*types.Header{parentHeader, choice.first.Header()}) {
+		if !s.verifyExtension(headerByHash[parentHeader.ParentHash], parentHeader, choice.first.Header()) {
 			delete(s.pendingChains, h)
 			continue
 		}
@@ -307,7 +327,7 @@ func (s *Synchronizer) merge(key common.Hash) {
 			return
 		}
 		delete(s.pendingChains, latestHash)
-		if !s.lightVerify([]*types.Header{base.latest.Header(), choice.first.Header()}) {
+		if !s.verifyExtension(base.finalized.Header(), base.latest.Header(), choice.first.Header()) {
 			return
 		}
 		// Prevent any decreasing.
@@ -337,7 +357,7 @@ func (s *Synchronizer) finalize() {
 			break
 		}
 		delete(s.pendingChains, latestHash)
-		if !s.lightVerify([]*types.Header{s.latestHead.Header(), choice.first.Header()}) {
+		if !s.verifyExtension(s.trustedHead.Header(), s.latestHead.Header(), choice.first.Header()) {
 			break
 		}
 		if choice.latest.NumberU64() > choice.finalized.NumberU64() {

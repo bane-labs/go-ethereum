@@ -91,7 +91,7 @@ func (b *Block) Sign(key dbft.PrivateKey) error {
 func (b *Block) Verify(pub dbft.PublicKey, sign []byte) error {
 	extra := dbftutil.Extra(b.header.Extra)
 	switch v := extra.Version(); v {
-	case dbftutil.ExtraV0:
+	case dbftutil.ExtraV0, dbftutil.ExtraV3:
 		sealHash := HonestSealHashV0(b.header)
 		pubkey, err := ecrypto.Ecrecover(sealHash.Bytes(), sign)
 		if err != nil {

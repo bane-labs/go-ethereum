@@ -1,9 +1,16 @@
 package light
 
 import (
+	"crypto/ecdsa"
+	"math/big"
+	"slices"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/dbft"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
 )
 
@@ -288,4 +295,104 @@ func TestVerifyV2(t *testing.T) {
 	))
 	require.NoError(t, err)
 	require.Equal(t, true, VerifyHeaders([]*types.Header{parent, current}))
+}
+
+func TestVerifyV3(t *testing.T) {
+	const n = 7
+	type vkey struct {
+		priv *ecdsa.PrivateKey
+		addr common.Address
+	}
+	vals := make([]vkey, n)
+	for i := 0; i < n; i++ {
+		priv, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		vals[i] = vkey{priv: priv, addr: crypto.PubkeyToAddress(priv.PublicKey)}
+	}
+	slices.SortFunc(vals, func(a, b vkey) int { return a.addr.Cmp(b.addr) })
+	addrs := make([]common.Address, n)
+	for i, v := range vals {
+		addrs[i] = v.addr
+	}
+	nc := dbftutil.GetNextConsensusHash(addrs)
+
+	signHeader := func(h *types.Header, idxs []int) []byte {
+		hash := dbft.HonestSealHashV0(h).Bytes()
+		buf := dbftutil.FlattenAddresses(addrs)
+		for _, idx := range idxs {
+			sig, err := crypto.Sign(hash, vals[idx].priv)
+			require.NoError(t, err)
+			buf = append(buf, sig...)
+		}
+		return buf
+	}
+	makeV3 := func(parent *types.Header, num int64, lastCommit []byte) *types.Header {
+		extra := make([]byte, dbftutil.HashableExtraV3Len+len(lastCommit))
+		extra[0] = byte(dbftutil.ExtraV3)
+		copy(extra[dbftutil.HashableExtraV3Len:], lastCommit)
+		return &types.Header{
+			ParentHash: parent.Hash(),
+			UncleHash:  types.EmptyUncleHash,
+			Difficulty: big.NewInt(2),
+			Number:     big.NewInt(num),
+			GasLimit:   30_000_000,
+			Time:       parent.Time + 2,
+			Extra:      extra,
+			MixDigest:  nc,
+		}
+	}
+
+	// ExtraV2 parent (block 59) carrying ECDSA NextConsensus in Extra[2:34].
+	extra59 := make([]byte, dbftutil.HashableExtraV1Len)
+	extra59[0] = byte(dbftutil.ExtraV2)
+	extra59[1] = byte(dbftutil.ExtraV1ThresholdScheme)
+	copy(extra59[2:2+common.HashLength], nc.Bytes())
+	h59 := &types.Header{
+		Number: big.NewInt(59),
+		Time:   1_700_000_000,
+		Extra:  extra59,
+	}
+
+	h60 := makeV3(h59, 60, nil)
+	h61 := makeV3(h60, 61, signHeader(h60, []int{0, 1, 2, 3, 4}))
+	h62 := makeV3(h61, 62, signHeader(h61, []int{2, 3, 4, 5, 6}))
+
+	require.True(t, VerifyHeaders([]*types.Header{h59, h60, h61, h62}))
+	require.True(t, VerifyHeaders([]*types.Header{h60, h61, h62}))
+
+	// Tampered signature in h62 LastCommit must fail.
+	h62BadSig := types.CopyHeader(h62)
+	h62BadSig.Extra = slices.Clone(h62.Extra)
+	h62BadSig.Extra[len(h62BadSig.Extra)-5] ^= 0xff
+	require.False(t, VerifyHeaders([]*types.Header{h60, h61, h62BadSig}))
+
+	// Unauthorized validator set in h62 LastCommit must fail against grandparent h60's NextConsensus.
+	rogueVals := make([]vkey, n)
+	for i := 0; i < n; i++ {
+		priv, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		rogueVals[i] = vkey{priv: priv, addr: crypto.PubkeyToAddress(priv.PublicKey)}
+	}
+	slices.SortFunc(rogueVals, func(a, b vkey) int { return a.addr.Cmp(b.addr) })
+	rogueAddrs := make([]common.Address, n)
+	for i, v := range rogueVals {
+		rogueAddrs[i] = v.addr
+	}
+	rogueCommit := dbftutil.FlattenAddresses(rogueAddrs)
+	hash61 := dbft.HonestSealHashV0(h61).Bytes()
+	for _, idx := range []int{0, 1, 2, 3, 4} {
+		sig, err := crypto.Sign(hash61, rogueVals[idx].priv)
+		require.NoError(t, err)
+		rogueCommit = append(rogueCommit, sig...)
+	}
+	h62Rogue := makeV3(h61, 62, rogueCommit)
+	require.False(t, VerifyHeaders([]*types.Header{h60, h61, h62Rogue}))
+
+	// Non-empty LastCommit on transition block h60 must fail.
+	h60Bad := makeV3(h59, 60, signHeader(h60, []int{0, 1, 2, 3, 4}))
+	require.False(t, VerifyHeaders([]*types.Header{h59, h60Bad}))
+
+	// Empty LastCommit on post-transition block h61 must fail.
+	h61Empty := makeV3(h60, 61, nil)
+	require.False(t, VerifyHeaders([]*types.Header{h59, h60, h61Empty}))
 }
