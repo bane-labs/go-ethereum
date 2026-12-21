@@ -404,7 +404,7 @@ func startNode(ctx *cli.Context, stack *node.Node, backend ethapi.Backend, isCon
 		}
 		if bft != nil {
 			head := backend.CurrentHeader()
-			if head != nil && backend.ChainConfig().IsNeoXPQAMEV(head.Number) {
+			if head != nil && backend.ChainConfig().IsNeoXPQAMEV(head.Number, head.Time) {
 				// Post-NeoXPQAMEV: only the standalone PQ keystore is required;
 				// the legacy BLS antimev-keystore may already be deleted.
 				unlockPQAntiMEVKeyStore(ctx, stack)

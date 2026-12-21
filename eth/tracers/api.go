@@ -1089,8 +1089,8 @@ func overrideConfig(original *params.ChainConfig, override *params.ChainConfig) 
 		copy.NeoXAMEVBlock = block
 		canon = false
 	}
-	if block := override.NeoXPQAMEVBlock; block != nil {
-		copy.NeoXPQAMEVBlock = block
+	if timestamp := override.NeoXPQAMEVTime; timestamp != nil {
+		copy.NeoXPQAMEVTime = timestamp
 		canon = false
 	}
 	if timestamp := override.CancunTime; timestamp != nil {

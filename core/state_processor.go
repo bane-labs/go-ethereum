@@ -624,7 +624,7 @@ func processKeyManagementOnPersist(evm *vm.EVM, blockAccessList *bal.Constructio
 		return nil
 	}
 	method := "onPersistV2"
-	if evm.ChainConfig().IsNeoXPQAMEV(evm.Context.BlockNumber) {
+	if evm.ChainConfig().IsNeoXPQAMEV(evm.Context.BlockNumber, evm.Context.Time) {
 		method = "onPersistV3"
 	}
 	data, err := systemcontracts.KeyManagementABIBasic.Pack(method)

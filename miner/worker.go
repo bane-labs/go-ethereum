@@ -424,7 +424,7 @@ func (miner *Miner) commitTransaction(ctx context.Context, env *environment, tx 
 			log.Trace("Ignoring envelope transaction more than limit", "hash", tx.Hash, "limit", envelopNumberLimit)
 			return nil
 		}
-		if miner.chainConfig.IsNeoXPQAMEV(env.header.Number) && antimev.IsEnvelopeV2(tx) {
+		if miner.chainConfig.IsNeoXPQAMEV(env.header.Number, env.header.Time) && antimev.IsEnvelopeV2(tx) {
 			hdr, err := antimev.DecodeEnvelopeV2(tx)
 			if err != nil {
 				return err

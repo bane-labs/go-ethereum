@@ -440,25 +440,83 @@ describe("KeyManagement", function () {
                 ).to.be.revertedWithCustomError(KeyManagement, ERRORS.SIDE_CALL_OT_ALLOWED);
             });
 
-            it("Should not pack keys before epoch boundary", async function () {
+            it("Should bootstrap PQ round immediately mid-epoch once all current CNs register, then not advance again before epoch boundary", async function () {
                 await electPendingConsensus();
-                for (let i = 0; i < SYS_SETTINGS.CONSENSUS_SIZE; i++) {
+                // Only 6 of 7 register PQ keys: must NOT bootstrap yet.
+                for (let i = 0; i < SYS_SETTINGS.CONSENSUS_SIZE - 1; i++) {
                     await KeyManagement.connect(signers[i]).registerPQKemKey(signers[i].address, makePQPubKey(i + 1));
                 }
-
-                // Before epoch boundary (including inside share window): nothing packed yet.
                 await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
                 expect(await KeyManagement.aggregatedCommitments(1)).to.eq("0x");
                 expect(await KeyManagement.roundNumber()).to.eq(0);
 
+                // Register the 7th PQ key -> immediate mid-epoch bootstrap to PQ round 1.
+                await KeyManagement.connect(signers[SYS_SETTINGS.CONSENSUS_SIZE - 1]).registerPQKemKey(
+                    signers[SYS_SETTINGS.CONSENSUS_SIZE - 1].address,
+                    makePQPubKey(SYS_SETTINGS.CONSENSUS_SIZE)
+                );
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                expect(await KeyManagement.roundNumber()).to.eq(1);
+                expect(await KeyManagement.roundNumberOfEpochs(0)).to.eq(1);
+                expect(ethers.getBytes(await KeyManagement.getPQCommitteeBundle(1)).length).to.eq(
+                    SYS_SETTINGS.CONSENSUS_SIZE * PQ_KEM_PK_SIZE
+                );
+
+                // Calling onPersistV3 again before epoch boundary (including inside share window)
+                // must NOT pack round 2 prematurely.
                 const targetHeight = await Governance.nextEpochStartHeight();
                 await networkHelpers.mineUpTo(Number(targetHeight) - 2 * SYS_SETTINGS.SHARE_PERIOD);
                 await MockSysCall.call_onPersistV2(Governance);
 
                 await networkHelpers.mineUpTo(Number(targetHeight) - SYS_SETTINGS.SHARE_PERIOD);
                 await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
-                expect(await KeyManagement.aggregatedCommitments(1)).to.eq("0x");
-                expect(await KeyManagement.roundNumber()).to.eq(0);
+                expect(await KeyManagement.aggregatedCommitments(2)).to.eq("0x");
+                expect(await KeyManagement.roundNumber()).to.eq(1);
+            });
+
+            it("Should bootstrap PQ round mid-epoch over a legacy BLS round without breaking next epoch increase check", async function () {
+                // Simulate legacy 96-byte BLS round 1 active at epoch start height 0.
+                await ethers.provider.send("hardhat_setStorageAt", [
+                    SYS_SETTINGS.KEYMANAGEMENT_PROXY,
+                    ethers.toBeHex(0, 32),
+                    ethers.toBeHex(1, 32),
+                ]);
+                const aggBaseSlot = ethers.solidityPackedKeccak256(["uint256", "uint256"], [1n, 9n]);
+                await ethers.provider.send("hardhat_setStorageAt", [
+                    SYS_SETTINGS.KEYMANAGEMENT_PROXY,
+                    aggBaseSlot,
+                    ethers.toBeHex(96 * 2 + 1, 32),
+                ]);
+
+                // Register 7 PQ keys for current standby consensus + 1 extra candidate WITHOUT a PQ key.
+                for (let i = 0; i < SYS_SETTINGS.CONSENSUS_SIZE; i++) {
+                    await Governance.connect(signers[i]).registerCandidate(500, PUBKEY, { value: SYS_SETTINGS.REGISTER_FEE });
+                    await KeyManagement.connect(signers[i]).registerPQKemKey(signers[i].address, makePQPubKey(60 + i));
+                }
+                await Governance.connect(signers[7]).registerCandidate(500, PUBKEY, { value: SYS_SETTINGS.REGISTER_FEE });
+
+                // Mid-epoch fork activation: immediately bootstraps PQ round 2 from currentConsensus.
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                expect(await KeyManagement.roundNumber()).to.eq(2);
+                expect(await KeyManagement.roundNumberOfEpochs(0)).to.eq(2);
+                expect(ethers.getBytes(await KeyManagement.getPQCommitteeBundle(2)).length).to.eq(
+                    SYS_SETTINGS.CONSENSUS_SIZE * PQ_KEM_PK_SIZE
+                );
+
+                // Elect signers[7] (missing PQ key) into pendingConsensus -> epoch boundary must drop
+                // and isRoundNumberIncreased(targetHeight, 0) must return false (2 > 2 is false).
+                for (const i of [0, 1, 2, 3, 4, 5, 7]) {
+                    await Governance.connect(signers[i]).vote(signers[i].address, { value: SYS_SETTINGS.VOTE_TARGET_AMOUNT });
+                }
+                const targetHeight = await Governance.nextEpochStartHeight();
+                await networkHelpers.mineUpTo(Number(targetHeight) - 2 * SYS_SETTINGS.SHARE_PERIOD);
+                await MockSysCall.call_onPersistV2(Governance);
+
+                await networkHelpers.mineUpTo(Number(targetHeight));
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                expect(await KeyManagement.roundNumber()).to.eq(2);
+                expect(await KeyManagement.roundNumberOfEpochs(targetHeight)).to.eq(2);
+                expect(await KeyManagement.isRoundNumberIncreased(targetHeight, 0)).to.eq(false);
             });
 
             it("Should drop and keep latest round at epoch boundary if a pending CN has not registered", async function () {
@@ -674,10 +732,12 @@ describe("KeyManagement", function () {
                 const initial: string[] = [...(await Governance.getCurrentConsensus())];
                 const epoch1Target = await Governance.nextEpochStartHeight();
 
-                // Pre-epoch window: Governance.onPersistV2 steps pendingConsensus by at most 1 validator.
+                // Pre-epoch window: KeyManagementV2 bootstraps PQ round 1 for initial committee,
+                // and Governance.onPersistV2 steps pendingConsensus by at most 1 validator.
                 await networkHelpers.mineUpTo(Number(epoch1Target) - 2 * SYS_SETTINGS.SHARE_PERIOD);
                 await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
                 await MockSysCall.call_onPersistV2(Governance);
+                expect(await kmV2.roundNumber()).to.eq(1);
 
                 const pending1: string[] = [...(await Governance.getPendingConsensus())];
                 const savedTarget: string[] = [...(await Governance.getTargetConsensus())];
@@ -693,7 +753,7 @@ describe("KeyManagement", function () {
                 const pending2: string[] = [...(await Governance.getPendingConsensus())];
                 expect(overlapCount(initial, curr1)).to.eq(6);
                 expect(overlapCount(curr1, pending2)).to.eq(6);
-                expect(await kmV2.roundNumber()).to.eq(1);
+                expect(await kmV2.roundNumber()).to.eq(2);
                 const step1Block = await ethers.provider.getBlockNumber();
                 const step2Target = await Governance.nextEpochStartHeight();
                 expect(step2Target).to.eq(BigInt(step1Block + SYS_SETTINGS.SHARE_PERIOD));
@@ -708,7 +768,7 @@ describe("KeyManagement", function () {
                 expect(overlapCount(curr1, curr2)).to.eq(6);
                 expect(overlapCount(curr2, pending3)).to.eq(6);
                 expect((await Governance.getTargetConsensus()).length).to.eq(0);
-                expect(await kmV2.roundNumber()).to.eq(2);
+                expect(await kmV2.roundNumber()).to.eq(3);
                 const step2Block = await ethers.provider.getBlockNumber();
                 const step3Target = await Governance.nextEpochStartHeight();
                 expect(step3Target).to.eq(BigInt(step2Block + SYS_SETTINGS.SHARE_PERIOD));
@@ -724,12 +784,12 @@ describe("KeyManagement", function () {
                 expect(overlapCount(curr3, expectedTargetAddrs)).to.eq(7);
                 expect((await Governance.getPendingConsensus()).length).to.eq(0);
                 expect((await Governance.getTargetConsensus()).length).to.eq(0);
-                expect(await kmV2.roundNumber()).to.eq(3);
+                expect(await kmV2.roundNumber()).to.eq(4);
                 const step3Block = await ethers.provider.getBlockNumber();
                 expect(await Governance.nextEpochStartHeight()).to.eq(BigInt(step3Block + SYS_SETTINGS.EPOCH_DURATION));
 
-                // All 3 PQ rounds have valid 7*1184-byte bundles.
-                for (let r = 1; r <= 3; r++) {
+                // All 4 PQ rounds (bootstrap + 3 staggered steps) have valid 7*1184-byte bundles.
+                for (let r = 1; r <= 4; r++) {
                     const bundle = await kmV2.getPQCommitteeBundle(r);
                     expect(ethers.getBytes(bundle).length).to.eq(7 * 1184);
                 }

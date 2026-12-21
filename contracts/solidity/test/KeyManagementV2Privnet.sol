@@ -11,7 +11,7 @@ import {GovProxyUpgradeable} from "../base/GovProxyUpgradeable.sol";
 // KeyManagementV2Privnet combines KeyManagementV0's non-ZK BLS DKG (ZK_VERSION = 0,
 // requiring no Groth16 R1CS/PK files and supporting n=1, 4, 7) with KeyManagementV2's
 // post-quantum ML-KEM-768 registration and onPersistV3 bundle packing for local privnet
-// migration testing across NeoXPQAMEVBlock.
+// migration testing across NeoXPQAMEVTime.
 contract KeyManagementV2Privnet is
     GovProxyUpgradeable,
     IKeyManagementV2,
@@ -256,15 +256,27 @@ contract KeyManagementV2Privnet is
     function onPersistV3() external {
         if (msg.sender != SYS_CALL) revert Errors.SideCallNotAllowed();
         uint targetHeight = IGovernance(GOV).nextEpochStartHeight();
-        if (block.number < targetHeight) return;
-
         uint n = IGovernance(GOV).consensusSize();
-        uint nextRound = roundNumber + 1;
-        _tryPackPendingPQKeys(nextRound, n);
-        if (_isPQRoundPacked(nextRound, n)) {
-            _recordAndSetToNewRound(targetHeight);
-        } else {
-            _dropAndSetToLatestRound(targetHeight);
+
+        if (block.number >= targetHeight) {
+            uint nextRound = roundNumber + 1;
+            _tryPackPQKeys(nextRound, IGovernance(GOV).getPendingConsensus(), n);
+            if (_isPQRoundPacked(nextRound, n)) {
+                _recordAndSetToNewRound(targetHeight);
+            } else {
+                _dropAndSetToLatestRound(targetHeight);
+            }
+            return;
+        }
+
+        if (roundNumber == 0 || !_isPQRoundPacked(roundNumber, n)) {
+            uint nextRound = roundNumber + 1;
+            _tryPackPQKeys(nextRound, IGovernance(GOV).getCurrentConsensus(), n);
+            if (_isPQRoundPacked(nextRound, n)) {
+                uint epochStart = IGovernance(GOV).currentEpochStartHeight();
+                roundNumberOfEpochs[epochStart] = nextRound;
+                roundNumber = nextRound;
+            }
         }
     }
 
@@ -283,15 +295,17 @@ contract KeyManagementV2Privnet is
         return pqKemByHash[firstHash].length == PQ_KEM_PK_SIZE;
     }
 
-    function _tryPackPendingPQKeys(uint round, uint n) internal {
-        address[] memory pendingConsensus = IGovernance(GOV)
-            .getPendingConsensus();
-        if (pendingConsensus.length != n || n == 0) {
+    function _tryPackPQKeys(
+        uint round,
+        address[] memory consensus,
+        uint n
+    ) internal {
+        if (consensus.length != n || n == 0) {
             return;
         }
         bytes memory packedHashes = new bytes(n * 32);
         for (uint i = 0; i < n; i++) {
-            bytes32 keyHash = pqKemKeyHashes[pendingConsensus[i]];
+            bytes32 keyHash = pqKemKeyHashes[consensus[i]];
             if (keyHash == bytes32(0)) {
                 return;
             }

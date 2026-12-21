@@ -532,7 +532,7 @@ func (g *Genesis) toBlockWithRoot(root common.Hash) *types.Block {
 			m = crypto.GetBFTHonestNodeCount(n)
 		)
 		if len(g.ExtraData) == 0 {
-			if g.Config.IsNeoXPQAMEV(big.NewInt(int64(g.Number))) {
+			if g.Config.IsNeoXPQAMEV(big.NewInt(int64(g.Number)), g.Timestamp) {
 				head.Extra = []byte{byte(dbftutil.ExtraV3)}
 			} else {
 				extra := make([]byte, dbftutil.HashableExtraV0Len+n*common.AddressLength+m*crypto.SignatureLength)

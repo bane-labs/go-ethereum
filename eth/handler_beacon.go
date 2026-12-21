@@ -153,7 +153,7 @@ func (h *beaconHandler) handleBlockBroadcast(peer *beacon.Peer, packet *beacon.N
 	}
 	if len(packet.CommitWitness) > 0 {
 		block = block.WithCommitWitness(packet.CommitWitness)
-	} else if h.chain.Config().IsNeoXPQAMEV(block.Number()) && peer.Version() >= beacon.BEACON4 {
+	} else if h.chain.Config().IsNeoXPQAMEV(block.Number(), block.Time()) && peer.Version() >= beacon.BEACON4 {
 		return fmt.Errorf("missing CommitWitness for ExtraV3 block %d (%s)", block.NumberU64(), block.Hash())
 	}
 	td := packet.TD

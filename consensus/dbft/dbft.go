@@ -523,7 +523,7 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 	// Avoid copying and may safely change the block itself, as this part
 	// of code is guaranteed to be called once by dBFT.
 	var pub *tpke.PublicKey
-	if c.chain.Config().IsNeoXAMEV(dbftBlock.header.Number) && !c.chain.Config().IsNeoXPQAMEV(dbftBlock.header.Number) {
+	if c.chain.Config().IsNeoXAMEV(dbftBlock.header.Number) && !c.chain.Config().IsNeoXPQAMEV(dbftBlock.header.Number, dbftBlock.header.Time) {
 		c.lock.RLock()
 		ks := c.amevKeystore
 		c.lock.RUnlock()
@@ -761,12 +761,12 @@ func (c *DBFT) newPrepareRequestCb(ts uint64, nonce uint64, txs []*types.Transac
 	header := ethBlock.Header()
 	header.GasUsed = result.GasUsed
 	multisig, threshold := c.getNextConsensus(header, state)
-	if c.chain.Config().IsNeoXPQAMEV(header.Number) {
+	if c.chain.Config().IsNeoXPQAMEV(header.Number, header.Time) {
 		header.MixDigest = multisig
 		var lastCommit []byte
 		if header.Number.Sign() > 0 {
 			parent := c.chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
-			if parent != nil && dbftutil.IsExtraV3(parent.Extra) {
+			if parent != nil && parent.Number.Sign() > 0 && dbftutil.IsExtraV3(parent.Extra) {
 				lastCommit = c.fetchParentCommitWitness(parent)
 				if len(lastCommit) == 0 {
 					log.Warn("Missing commit witness for ExtraV3 parent block when building PrepareRequest",
@@ -859,8 +859,22 @@ func (c *DBFT) verifyCommitCb(p dbft.ConsensusPayload[common.Hash, *types.Transa
 	cc := p.GetCommit().(*commit)
 	h := big.NewInt(int64(p.Height()))
 
-	if expected := c.getBlockExtraVersion(h); cc.version != expected {
-		return fmt.Errorf("%w: expected %d, got %d", dbftutil.ErrUnexpectedExtraVersion, expected, cc.version)
+	expected := c.getBlockExtraVersion(h)
+	// Handle the 1-block timestamp fork boundary where a peer's ExtraV3 Commit
+	// arrives before PrepareRequest (so c.sealingProposal.Time is not yet known).
+	if expected != dbftutil.ExtraV3 &&
+		c.chain.Config().NeoXPQAMEVTime != nil &&
+		(c.sealingProposal == nil || c.sealingProposal.Number == nil || c.sealingProposal.Number.Cmp(h) != 0) &&
+		len(cc.signature) == crypto.SignatureLength {
+		cc.version = dbftutil.ExtraV3
+		return nil
+	}
+	if cc.version != expected {
+		if c.sealingProposal != nil && c.sealingProposal.Number != nil && c.sealingProposal.Number.Cmp(h) == 0 {
+			cc.version = expected
+		} else {
+			return fmt.Errorf("%w: expected %d, got %d", dbftutil.ErrUnexpectedExtraVersion, expected, cc.version)
+		}
 	}
 
 	var (
@@ -1010,7 +1024,7 @@ func (c *DBFT) processMissingTransactions(req *prepareRequest) {
 	missingBlobs := make(map[common.Hash]struct{})
 	missingPQSidecars := make(map[common.Hash]struct{})
 	missingTxs := make(map[common.Hash]int)
-	isPQ := c.chain != nil && req.SealingProposal != nil && c.chain.Config().IsNeoXPQAMEV(req.SealingProposal.Number)
+	isPQ := c.chain != nil && req.SealingProposal != nil && c.chain.Config().IsNeoXPQAMEV(req.SealingProposal.Number, req.SealingProposal.Time)
 	for i, tx := range req.Txs {
 		if isPQ && c.pendingCache != nil {
 			if hdr, err := antimev.DecodeEnvelopeV2(tx); err == nil {
@@ -1565,7 +1579,7 @@ func (c *DBFT) newPreBlockFromContext(sealingProposal *types.Header) *PreBlock {
 	if c.dkgSnapshot != nil && c.dkgSnapshot.Round > 0 {
 		round = uint32(c.dkgSnapshot.Round - 1)
 	}
-	isPQ := c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number)
+	isPQ := c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number, h.Time)
 	res := &PreBlock{
 		header:                 h,
 		dkgRound:               round,
@@ -1914,7 +1928,7 @@ func (c *DBFT) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 		isEthSig      = cfg.IsNeoXEthSig(header.Number)
 		isV1Extra     = isAMEV || cfg.IsNeoXAMEV(new(big.Int).Add(header.Number, bigOne))
 		isV2Extra     = isEthSig || cfg.IsNeoXEthSig(new(big.Int).Add(header.Number, bigOne))
-		isV3Extra     = cfg.IsNeoXPQAMEV(header.Number)
+		isV3Extra     = cfg.IsNeoXPQAMEV(header.Number, header.Time)
 		expectedExtra = dbftutil.ExtraV0
 		extra         = dbftutil.Extra(header.Extra)
 	)
@@ -2303,7 +2317,7 @@ func (c *DBFT) VerifyCommitWitness(chain consensus.ChainHeaderReader, header *ty
 }
 
 // verifyExtraV3LastCommit validates ExtraV3's LastCommit section against parent (H-1)
-// and grandparent (H-2). When parent is pre-ExtraV3 (i.e. transition block H == NeoXPQAMEVBlock),
+// and grandparent (H-2). When parent is pre-ExtraV3 (i.e. transition block at NeoXPQAMEVTime),
 // LastCommit must be empty because parent is already self-certified.
 func (c *DBFT) verifyExtraV3LastCommit(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, parent *types.Header) error {
 	if !dbftutil.IsExtraV3(parent.Extra) || parent.Number.Sign() <= 0 {
@@ -2424,7 +2438,7 @@ func (c *DBFT) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 	// Set proper Extra version based on the proposal height. The rest components of
 	// Header's Extra (validators addresses / global TPKE pub and validators
 	// signatures) are treated as changeable and are not filled in during Prepare.
-	if chain.Config().IsNeoXPQAMEV(header.Number) {
+	if chain.Config().IsNeoXPQAMEV(header.Number, header.Time) {
 		header.Extra = []byte{byte(dbftutil.ExtraV3)}
 	} else if chain.Config().IsNeoXAMEV(new(big.Int).Add(header.Number, bigOne)) {
 		var extraVersion dbftutil.ExtraVersion
@@ -2869,7 +2883,27 @@ func (c *DBFT) OnPayload(cp *dbftproto.Message) error {
 }
 
 func (c *DBFT) getBlockExtraVersion(height *big.Int) dbftutil.ExtraVersion {
-	if c.chain.Config().IsNeoXPQAMEV(height) {
+	var (
+		blockTime uint64
+		hasTime   bool
+	)
+	if c.sealingProposal != nil && c.sealingProposal.Number != nil && c.sealingProposal.Number.Cmp(height) == 0 {
+		blockTime = c.sealingProposal.Time
+		hasTime = true
+	} else if c.chain != nil {
+		if hdr := c.chain.GetHeaderByNumber(height.Uint64()); hdr != nil {
+			blockTime = hdr.Time
+			hasTime = true
+		} else if height.Sign() > 0 {
+			if parent := c.chain.GetHeaderByNumber(height.Uint64() - 1); parent != nil && c.chain.Config().IsNeoXPQAMEV(height, parent.Time) {
+				return dbftutil.ExtraV3
+			}
+		}
+	}
+	if hasTime && c.chain.Config().IsNeoXPQAMEV(height, blockTime) {
+		return dbftutil.ExtraV3
+	}
+	if !hasTime && c.chain.Config().NeoXPQAMEVTime != nil && *c.chain.Config().NeoXPQAMEVTime == 0 && c.chain.Config().IsNeoXAMEV(height) {
 		return dbftutil.ExtraV3
 	}
 	if c.chain.Config().IsNeoXEthSig(height) || c.chain.Config().IsNeoXEthSig(new(big.Int).Add(height, bigOne)) {
@@ -3280,7 +3314,7 @@ func (c *DBFT) getNextConsensus(h *types.Header, s *state.StateDB) (common.Hash,
 	}
 	multisig = dbftutil.GetNextConsensusHash(nextVals)
 	nextHeight := new(big.Int).Add(h.Number, bigOne)
-	if !c.chain.Config().IsNeoXAMEV(nextHeight) || c.chain.Config().IsNeoXPQAMEV(nextHeight) {
+	if !c.chain.Config().IsNeoXAMEV(nextHeight) || c.chain.Config().IsNeoXPQAMEV(h.Number, h.Time) {
 		return multisig, threshold
 	}
 	pub, err := c.getGlobalPublicKey(h, s)

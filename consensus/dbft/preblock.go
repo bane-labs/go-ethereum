@@ -40,7 +40,7 @@ type PreBlock struct {
 	// KeyManagement system contract.
 	dkgRound uint32
 
-	// Post-quantum Anti-MEV context (active starting from NeoXPQAMEVBlock).
+	// Post-quantum Anti-MEV context (active starting from NeoXPQAMEVTime).
 	isPQ            bool
 	pqCommitteeCurr *pqtpke.CommitteePublicKey
 	pqCommitteePrev *pqtpke.CommitteePublicKey

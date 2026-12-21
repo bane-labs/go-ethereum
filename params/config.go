@@ -340,11 +340,11 @@ type ChainConfig struct {
 
 	PBTTime *uint64 `json:"binaryTrieTime,omitempty"` // EIP-8297 partitioned binary tree switch time (nil = no fork, 0 = already on the tree)
 
-	// Neo X specific forks, enabled after Shanghai but before Cancun, represented in blocks
+	// Neo X specific forks (block-based pre-Cancun forks and timestamp-based post-Osaka forks)
 	NeoXDKGBlock    *big.Int `json:"neoXDKGBlock,omitempty"`    // Block-based switch to DKG related logic for dBFT, system contracts and processing engine (nil = no fork, 0 = already activated)
 	NeoXAMEVBlock   *big.Int `json:"neoXAMEVBlock,omitempty"`   // Block-based switch to anti-MEV related logic for dBFT (nil = no fork, 0 = already activated)
 	NeoXEthSigBlock *big.Int `json:"neoXEthSigBlock,omitempty"` // Block-based switch to fix block signature from NeoXAMEVBlock (nil = no fork, 0 = already activated)
-	NeoXPQAMEVBlock *big.Int `json:"neoXPQAMEVBlock,omitempty"` // Block-based switch to post-quantum ML-KEM-768 MPCitH-VE Anti-MEV (nil = no fork, 0 = already activated)
+	NeoXPQAMEVTime  *uint64  `json:"neoXPQAMEVTime,omitempty"`  // Timestamp-based switch to post-quantum ML-KEM-768 MPCitH-VE Anti-MEV (nil = no fork, 0 = already activated)
 
 	// TerminalTotalDifficulty is the amount of total difficulty reached by
 	// the network that triggers the consensus upgrade.
@@ -597,7 +597,7 @@ func (c *ChainConfig) Description() string {
 	banner += "\n"
 
 	// Create a list of forks only Neo X uses
-	banner += "Neo X specific hard forks (block based):\n"
+	banner += "Neo X specific hard forks:\n"
 	if c.NeoXDKGBlock != nil {
 		banner += fmt.Sprintf(" - NeoXDKG:                     #%-8v\n", c.NeoXDKGBlock)
 	}
@@ -607,8 +607,8 @@ func (c *ChainConfig) Description() string {
 	if c.NeoXEthSigBlock != nil {
 		banner += fmt.Sprintf(" - NeoXEthSig:                  #%-8v\n", c.NeoXEthSigBlock)
 	}
-	if c.NeoXPQAMEVBlock != nil {
-		banner += fmt.Sprintf(" - NeoXPQAMEV:                  #%-8v\n", c.NeoXPQAMEVBlock)
+	if c.NeoXPQAMEVTime != nil {
+		banner += fmt.Sprintf(" - NeoXPQAMEV:                  @%-10v\n", *c.NeoXPQAMEVTime)
 	}
 	return banner
 }
@@ -773,9 +773,9 @@ func (c *ChainConfig) IsNeoXEthSig(num *big.Int) bool {
 	return c.IsLondon(num) && isBlockForked(c.NeoXEthSigBlock, num)
 }
 
-// IsNeoXPQAMEV returns whether num is either equal to the NeoXPQAMEV fork block or greater.
-func (c *ChainConfig) IsNeoXPQAMEV(num *big.Int) bool {
-	return c.IsNeoXAMEV(num) && isBlockForked(c.NeoXPQAMEVBlock, num)
+// IsNeoXPQAMEV returns whether time is either equal to the NeoXPQAMEV fork time or greater.
+func (c *ChainConfig) IsNeoXPQAMEV(num *big.Int, time uint64) bool {
+	return c.IsNeoXAMEV(num) && isTimestampForked(c.NeoXPQAMEVTime, time)
 }
 
 // IsCancun returns whether time is either equal to the Cancun fork time or greater.
@@ -890,13 +890,13 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		{name: "neoXDKGBlock", block: c.NeoXDKGBlock, optional: true},
 		{name: "neoXAMEVBlock", block: c.NeoXAMEVBlock, optional: true},
 		{name: "neoXEthSigBlock", block: c.NeoXEthSigBlock, optional: true},
-		{name: "neoXPQAMEVBlock", block: c.NeoXPQAMEVBlock, optional: true},
 		{name: "cancunTime", timestamp: c.CancunTime, optional: true},
 		{name: "pragueTime", timestamp: c.PragueTime, optional: true},
 		{name: "osakaTime", timestamp: c.OsakaTime, optional: true},
 		{name: "bpo1", timestamp: c.BPO1Time, optional: true},
 		{name: "bpo2", timestamp: c.BPO2Time, optional: true},
 		{name: "amsterdam", timestamp: c.AmsterdamTime, optional: true},
+		{name: "neoXPQAMEV", timestamp: c.NeoXPQAMEVTime, optional: true},
 		{name: "bogota", timestamp: c.BogotaTime, optional: true},
 		{name: "bpo3", timestamp: c.BPO3Time, optional: true},
 		{name: "bpo4", timestamp: c.BPO4Time, optional: true},
@@ -1064,9 +1064,6 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	if isForkBlockIncompatible(c.NeoXEthSigBlock, newcfg.NeoXEthSigBlock, headNumber) {
 		return newBlockCompatError("NeoXEthSig fork block", c.NeoXEthSigBlock, newcfg.NeoXEthSigBlock)
 	}
-	if isForkBlockIncompatible(c.NeoXPQAMEVBlock, newcfg.NeoXPQAMEVBlock, headNumber) {
-		return newBlockCompatError("NeoXPQAMEV fork block", c.NeoXPQAMEVBlock, newcfg.NeoXPQAMEVBlock)
-	}
 	if isForkTimestampIncompatible(c.CancunTime, newcfg.CancunTime, headTimestamp) {
 		return newTimestampCompatError("Cancun fork timestamp", c.CancunTime, newcfg.CancunTime)
 	}
@@ -1093,6 +1090,9 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	}
 	if isForkTimestampIncompatible(c.AmsterdamTime, newcfg.AmsterdamTime, headTimestamp) {
 		return newTimestampCompatError("Amsterdam fork timestamp", c.AmsterdamTime, newcfg.AmsterdamTime)
+	}
+	if isForkTimestampIncompatible(c.NeoXPQAMEVTime, newcfg.NeoXPQAMEVTime, headTimestamp) {
+		return newTimestampCompatError("NeoXPQAMEV fork timestamp", c.NeoXPQAMEVTime, newcfg.NeoXPQAMEVTime)
 	}
 	if isForkTimestampIncompatible(c.BogotaTime, newcfg.BogotaTime, headTimestamp) {
 		return newTimestampCompatError("Bogota fork timestamp", c.BogotaTime, newcfg.BogotaTime)
