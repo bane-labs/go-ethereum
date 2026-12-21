@@ -120,8 +120,8 @@ func (s *EthereumAPI) MaxEnvelopeGas(ctx context.Context) (*hexutil.Big, error) 
 	return (*hexutil.Big)(maxGas), err
 }
 
-// PqCommittee returns the current (and pending, when ready) post-quantum ML-KEM-768
-// committee public keys along with pre-epoch rotation guidance (eth_pqCommittee).
+// PqCommittee returns the active post-quantum ML-KEM-768 committee public keys
+// (eth_pqCommittee).
 func (s *EthereumAPI) PqCommittee(ctx context.Context) (*antimev.PQCommitteeInfo, error) {
 	return s.b.PQCommittee(ctx)
 }

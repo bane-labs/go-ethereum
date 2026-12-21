@@ -48,23 +48,25 @@ func (b *EthAPIBackend) callSystemView(ctx context.Context, contract common.Addr
 	return contractABI.Unpack(method, res.ReturnData)
 }
 
-func (b *EthAPIBackend) getPQRoundAndNextEpoch(ctx context.Context) (uint32, uint64, error) {
+func (b *EthAPIBackend) getPQRound(ctx context.Context) (uint32, error) {
 	roundOut, err := b.callSystemView(ctx, systemcontracts.KeyManagementProxyHash, systemcontracts.KeyManagementABIBasic, "roundNumber")
 	if err != nil || len(roundOut) == 0 {
-		return 0, 0, fmt.Errorf("failed to query roundNumber: %w", err)
+		return 0, fmt.Errorf("failed to query roundNumber: %w", err)
 	}
 	roundBig, ok := roundOut[0].(*big.Int)
 	if !ok {
-		return 0, 0, errors.New("unexpected roundNumber type")
+		return 0, errors.New("unexpected roundNumber type")
 	}
+	return uint32(roundBig.Uint64()), nil
+}
 
-	var nextEpoch uint64
+func (b *EthAPIBackend) getNextEpochStartHeight(ctx context.Context) uint64 {
 	if nextOut, err := b.callSystemView(ctx, systemcontracts.GovernanceProxyHash, systemcontracts.GovernanceABI, "nextEpochStartHeight"); err == nil && len(nextOut) > 0 {
 		if nb, ok := nextOut[0].(*big.Int); ok && nb.IsUint64() {
-			nextEpoch = nb.Uint64()
+			return nb.Uint64()
 		}
 	}
-	return uint32(roundBig.Uint64()), nextEpoch, nil
+	return 0
 }
 
 func (b *EthAPIBackend) getPQCommitteeByRound(ctx context.Context, round uint32) (*pqtpke.CommitteePublicKey, error) {
@@ -88,7 +90,7 @@ func (b *EthAPIBackend) PQCommittee(ctx context.Context) (*antimev.PQCommitteeIn
 	if head == nil || !b.ChainConfig().IsNeoXPQAMEV(head.Number) {
 		return nil, errPQAMEVNotActive
 	}
-	currentRound, nextEpoch, err := b.getPQRoundAndNextEpoch(ctx)
+	currentRound, err := b.getPQRound(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -105,31 +107,14 @@ func (b *EthAPIBackend) PQCommittee(ctx context.Context) (*antimev.PQCommitteeIn
 		pubKeys[i] = cp
 	}
 
-	info := &antimev.PQCommitteeInfo{
+	return &antimev.PQCommitteeInfo{
 		CurrentRound:         currentRound,
 		CommitteeID:          cid,
 		Threshold:            currentCommittee.Threshold,
 		Total:                currentCommittee.Total,
 		PubKeys:              pubKeys,
-		NextEpochStartHeight: nextEpoch,
-	}
-
-	if pendingCommittee, err := b.getPQCommitteeByRound(ctx, currentRound+1); err == nil && pendingCommittee != nil {
-		info.PendingRound = currentRound + 1
-		pcid := common.Hash(pendingCommittee.KEMCommitteeID())
-		info.PendingCommitteeID = &pcid
-		pendingPubs := make([]hexutil.Bytes, len(pendingCommittee.Nodes))
-		for i, n := range pendingCommittee.Nodes {
-			cp := make([]byte, len(n.KEMPK))
-			copy(cp, n.KEMPK[:])
-			pendingPubs[i] = cp
-		}
-		info.PendingPubKeys = pendingPubs
-		if nextEpoch > 0 && head.Number.Uint64()+antimev.PQPreEpochSwitchWindow >= nextEpoch {
-			info.UsePending = true
-		}
-	}
-	return info, nil
+		NextEpochStartHeight: b.getNextEpochStartHeight(ctx),
+	}, nil
 }
 
 // UploadPQEnvelope implements eth_uploadPQEnvelope with pre-authentication
@@ -183,18 +168,19 @@ func (b *EthAPIBackend) UploadPQEnvelope(ctx context.Context, args antimev.Uploa
 		return common.Hash{}, antimev.ErrPQSidecarAccountQuotaExceeded
 	}
 
-	// 4. Epoch & pre-epoch rotation check.
-	currentRound, nextEpoch, err := b.getPQRoundAndNextEpoch(ctx)
+	// 4. Epoch check: accept currentRound, and also currentRound-1 (>= 1) so
+	// clients encrypting just before an epoch boundary upload seamlessly across
+	// staggered 1-by-1 committee rotations.
+	currentRound, err := b.getPQRound(ctx)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	if args.Epoch != currentRound && args.Epoch != currentRound+1 {
-		return common.Hash{}, fmt.Errorf("invalid PQ epoch %d (current %d)", args.Epoch, currentRound)
+	minEpoch := currentRound
+	if currentRound >= 2 {
+		minEpoch = currentRound - 1
 	}
-	if args.Epoch == currentRound && nextEpoch > 0 && head.Number.Uint64()+antimev.PQPreEpochSwitchWindow >= nextEpoch {
-		if _, err := b.getPQCommitteeByRound(ctx, currentRound+1); err == nil {
-			return common.Hash{}, antimev.ErrPQEpochRotation
-		}
+	if args.Epoch < minEpoch || args.Epoch > currentRound {
+		return common.Hash{}, fmt.Errorf("invalid PQ epoch %d (allowed [%d..%d])", args.Epoch, minEpoch, currentRound)
 	}
 
 	// 5. Verify 168-bit MPCitH-VE proof bound to EnvelopeContext (with RepHashes early-abort).
@@ -240,17 +226,18 @@ func (eth *Ethereum) validatePQEnvelopeTx(tx *types.Transaction, from common.Add
 	}
 	envCtx := hdr.Context(from, tx.Nonce())
 
-	// Enforce pre-epoch switch window: reject newly incoming envelopes targeting
-	// the outgoing epoch once pending committee keys are packed and within k=10 blocks.
+	// Enforce decryptable epoch window: with staggered 1-by-1 rotation
+	// (Governance.onPersistV2), both currentRound and currentRound-1 (>= 1) are
+	// always decryptable with (n-1)/n committee overlap. Reject stale (< currentRound-1)
+	// or premature (> currentRound) epochs.
 	if eth.APIBackend != nil {
-		if currentRound, nextEpoch, err := eth.APIBackend.getPQRoundAndNextEpoch(context.Background()); err == nil {
-			if envCtx.Epoch < currentRound {
-				return antimev.ErrPQEpochRotation
+		if currentRound, err := eth.APIBackend.getPQRound(context.Background()); err == nil && currentRound > 0 {
+			minEpoch := currentRound
+			if currentRound >= 2 {
+				minEpoch = currentRound - 1
 			}
-			if envCtx.Epoch == currentRound && nextEpoch > 0 && head.Number.Uint64()+antimev.PQPreEpochSwitchWindow >= nextEpoch {
-				if _, err := eth.APIBackend.getPQCommitteeByRound(context.Background(), currentRound+1); err == nil {
-					return antimev.ErrPQEpochRotation
-				}
+			if envCtx.Epoch < minEpoch || envCtx.Epoch > currentRound {
+				return antimev.ErrPQEpochRotation
 			}
 		}
 	}
@@ -260,10 +247,8 @@ func (eth *Ethereum) validatePQEnvelopeTx(tx *types.Transaction, from common.Add
 
 // hasValidPQSidecarForTx performs a fast O(1) in-memory check that a V2 PQ
 // Envelope transaction still has its verified, context-matching PQSidecar
-// cached in the beacon client. Used during block building (unlike
-// validatePQEnvelopeTx, it does not re-apply the pre-epoch admission switch
-// window so already-admitted envelopes for the outgoing epoch remain
-// includable until the epoch actually rotates).
+// cached in the beacon client. Used during block building alongside the O(1)
+// state-backed epoch window check in miner/worker.go.
 func (eth *Ethereum) hasValidPQSidecarForTx(tx *types.Transaction, from common.Address) error {
 	hdr, err := antimev.DecodeEnvelopeV2(tx)
 	if err != nil {

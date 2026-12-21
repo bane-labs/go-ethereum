@@ -425,6 +425,25 @@ func (miner *Miner) commitTransaction(ctx context.Context, env *environment, tx 
 			return nil
 		}
 		if miner.chainConfig.IsNeoXPQAMEV(env.header.Number) && antimev.IsEnvelopeV2(tx) {
+			hdr, err := antimev.DecodeEnvelopeV2(tx)
+			if err != nil {
+				return err
+			}
+			// Enforce decryptable epoch window [currentRound-1, currentRound] via O(1)
+			// read of KeyManagementV2.roundNumber (slot 0) so stale or premature PQ
+			// envelopes are never packed on-chain.
+			if roundBig := env.state.GetState(systemcontracts.KeyManagementProxyHash, common.Hash{}).Big(); roundBig.Sign() > 0 {
+				currRound := uint32(roundBig.Uint64())
+				minRound := currRound
+				if currRound >= 2 {
+					minRound = currRound - 1
+				}
+				if hdr.Epoch < minRound || hdr.Epoch > currRound {
+					log.Debug("Skipping V2 PQ envelope outside decryptable epoch window",
+						"hash", tx.Hash(), "epoch", hdr.Epoch, "currentRound", currRound)
+					return antimev.ErrPQEpochRotation
+				}
+			}
 			miner.confMu.RLock()
 			validator := miner.pqEnvelopeValidator
 			miner.confMu.RUnlock()

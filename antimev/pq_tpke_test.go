@@ -284,18 +284,14 @@ func TestGeneratePQEncryptedTx(t *testing.T) {
 		require.NoError(t, rpcClient.CallContext(ctx, &info, "eth_pqCommittee"))
 		pubKeys := info.PubKeys
 		targetEp = info.CurrentRound
-		if info.UsePending && len(info.PendingPubKeys) > 0 {
-			pubKeys = info.PendingPubKeys
-			targetEp = info.PendingRound
-		}
 		bundle := make([]byte, 0, len(pubKeys)*pqtpke.KEMPublicKeySize)
 		for _, pk := range pubKeys {
 			bundle = append(bundle, pk...)
 		}
 		committee, err = PQCommitteeFromBundle(bundle)
 		require.NoError(t, err)
-		t.Logf("Fetched live PQ committee from %s: round=%d (usePending=%v) t=%d n=%d committeeID=%s",
-			rpcURL, targetEp, info.UsePending, committee.Threshold, committee.Total, info.CommitteeID.Hex())
+		t.Logf("Fetched live PQ committee from %s: round=%d t=%d n=%d committeeID=%s",
+			rpcURL, targetEp, committee.Threshold, committee.Total, info.CommitteeID.Hex())
 	} else {
 		pqKss = make([]*PQKeyStore, np.size)
 		bundle := make([]byte, 0, np.size*pqtpke.KEMPublicKeySize)

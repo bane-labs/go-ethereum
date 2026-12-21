@@ -4,6 +4,7 @@ pragma solidity ^0.8.25;
 import {Errors} from "./libraries/Errors.sol";
 import {IGovReward} from "./interfaces/IGovReward.sol";
 import {IKeyManagement} from "./interfaces/IKeyManagement.sol";
+import {IKeyManagementV2} from "./interfaces/IKeyManagementV2.sol";
 import {IGovernance} from "./interfaces/IGovernance.sol";
 import {IPolicy} from "./interfaces/IPolicy.sol";
 import {GovProxyUpgradeable} from "./base/GovProxyUpgradeable.sol";
@@ -76,6 +77,15 @@ contract Governance is IGovernance, ReentrancyGuard, GovProxyUpgradeable {
     uint public sharePeriodDuration;
     // the pending group of block validators
     address[] public pendingConsensus;
+
+    // --- Storage slots appended for NeoXPQAMEV staggered 1-by-1 rotation (DO NOT REORDER ABOVE) ---
+
+    // target consensus elected for multi-step 1-by-1 PQ committee rotation (empty when converged)
+    address[] public targetConsensus;
+    // active duration for the current epoch (epochDuration normally; sharePeriodDuration during multi-step rotation)
+    uint public currentEpochDuration;
+    // target height recorded by KeyManagement on the previous epoch boundary
+    uint public lastEpochTargetHeight;
 
     receive() external payable nonReentrant {
         if (msg.sender != GOV_REWARD) revert Errors.SideCallNotAllowed();
@@ -265,42 +275,69 @@ contract Governance is IGovernance, ReentrancyGuard, GovProxyUpgradeable {
         emit Persist(currentConsensus);
     }
 
+    // onPersistV2 is called at the beginning of every block (after KeyManagement).
+    // Any multi-validator committee change is staggered 1 validator per step to
+    // guarantee (n-1)/n committee overlap across round transitions (seamless
+    // cross-epoch PQ Anti-MEV decryption without DKG resharing). Once PQ mode is
+    // active, remaining rotation steps use sharePeriodDuration mini-epochs; under
+    // pre-fork BLS DKG, full epochDuration is preserved for DKG compatibility.
     function onPersistV2() external {
         // NOTE: suppose onPersist always happens at the beginning of every block
         if (msg.sender != SYS_CALL) revert Errors.SideCallNotAllowed();
         // only settle validator reward if there is no epoch change
         IGovReward(GOV_REWARD).withdraw();
 
-        // set pending consensus as running, and update tag values
-        if (block.number >= nextEpochStartHeight()) {
+        uint target = nextEpochStartHeight();
+        if (block.number >= target) {
+            uint prevTarget = lastEpochTargetHeight != 0
+                ? lastEpochTargetHeight
+                : currentEpochStartHeight;
+            lastEpochTargetHeight = target;
             currentEpochStartHeight = block.number;
-            // check if key generation succeeds, keep the same members if not
-            if (
-                IKeyManagement(KEY_MANAGEMENT).isRoundNumberIncreased(
-                    currentEpochStartHeight,
-                    currentEpochStartHeight - epochDuration
-                )
-            ) {
+
+            bool increased = IKeyManagement(KEY_MANAGEMENT)
+                .isRoundNumberIncreased(target, prevTarget);
+            if (increased && pendingConsensus.length > 0) {
                 currentConsensus = pendingConsensus;
             }
-            // reset pending value and start a new epoch
             delete pendingConsensus;
+
+            if (increased && targetConsensus.length > 0 && _isPQModeActive()) {
+                (
+                    address[] memory nextStep,
+                    bool moreSteps
+                ) = _stepConsensus(currentConsensus, targetConsensus);
+                if (_hasConsensusDiff(currentConsensus, nextStep)) {
+                    pendingConsensus = nextStep;
+                    currentEpochDuration = sharePeriodDuration;
+                    if (!moreSteps) {
+                        delete targetConsensus;
+                    }
+                    emit Persist(currentConsensus);
+                    emit Persist(pendingConsensus);
+                    return;
+                }
+            }
+            delete targetConsensus;
+            currentEpochDuration = epochDuration;
             emit Persist(currentConsensus);
         }
-        if (
-            block.number <
-            nextEpochStartHeight() - 2 * sharePeriodDuration
-        ) return;
 
-        // settle vote epoch as pending but keep the running consensus
-        address[] memory candidates = candidateList.values();
-        uint length = candidates.length;
+        if (block.number + 2 * sharePeriodDuration < nextEpochStartHeight()) {
+            return;
+        }
+
         if (pendingConsensus.length == 0) {
-            // compute and update pending consensus
-            if (length < consensusSize || totalVotes < voteTargetAmount) {
-                pendingConsensus = standByValidators;
+            address[] memory elected = _electConsensus();
+            (address[] memory step, bool moreSteps) = _stepConsensus(
+                currentConsensus,
+                elected
+            );
+            pendingConsensus = step;
+            if (moreSteps) {
+                targetConsensus = elected;
             } else {
-                pendingConsensus = _computeConsensus(candidates);
+                delete targetConsensus;
             }
             emit Persist(pendingConsensus);
         }
@@ -325,8 +362,112 @@ contract Governance is IGovernance, ReentrancyGuard, GovProxyUpgradeable {
         return pendingConsensus;
     }
 
+    function getTargetConsensus() public view returns (address[] memory) {
+        return targetConsensus;
+    }
+
     function nextEpochStartHeight() public view returns (uint) {
-        return currentEpochStartHeight + epochDuration;
+        uint dur = currentEpochDuration > 0
+            ? currentEpochDuration
+            : epochDuration;
+        return currentEpochStartHeight + dur;
+    }
+
+    function _isPQModeActive() internal view returns (bool) {
+        try IKeyManagement(KEY_MANAGEMENT).roundNumber() returns (uint r) {
+            if (r == 0) return false;
+            try
+                IKeyManagementV2(KEY_MANAGEMENT).getPQCommitteeBundle(r)
+            returns (bytes memory bundle) {
+                return bundle.length > 0;
+            } catch {
+                return false;
+            }
+        } catch {
+            return false;
+        }
+    }
+
+    function _electConsensus() internal view returns (address[] memory) {
+        address[] memory candidates = candidateList.values();
+        if (candidates.length < consensusSize || totalVotes < voteTargetAmount) {
+            return standByValidators;
+        }
+        return _computeConsensus(candidates);
+    }
+
+    function _containsAddress(
+        address[] memory list,
+        address addr
+    ) internal pure returns (bool) {
+        for (uint i = 0; i < list.length; i++) {
+            if (list[i] == addr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function _hasConsensusDiff(
+        address[] memory a,
+        address[] memory b
+    ) internal pure returns (bool) {
+        if (a.length != b.length) {
+            return true;
+        }
+        for (uint i = 0; i < a.length; i++) {
+            if (!_containsAddress(b, a[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // _stepConsensus advances curr toward target by replacing at most ONE validator,
+    // ensuring (n-1)/n overlap between consecutive rounds. Returns the next committee
+    // and whether additional steps are still needed to reach target.
+    function _stepConsensus(
+        address[] memory curr,
+        address[] memory target
+    ) internal pure returns (address[] memory next, bool moreSteps) {
+        if (curr.length != target.length || curr.length == 0) {
+            return (target, false);
+        }
+        uint outIdx = curr.length;
+        for (uint i = 0; i < curr.length; i++) {
+            if (!_containsAddress(target, curr[i])) {
+                outIdx = i;
+                break;
+            }
+        }
+        if (outIdx == curr.length) {
+            // Same validator set already active.
+            return (curr, false);
+        }
+        address inAddr = address(0);
+        for (uint i = 0; i < target.length; i++) {
+            if (!_containsAddress(curr, target[i])) {
+                inAddr = target[i];
+                break;
+            }
+        }
+        if (inAddr == address(0)) {
+            return (curr, false);
+        }
+
+        next = new address[](curr.length);
+        for (uint i = 0; i < curr.length; i++) {
+            next[i] = curr[i];
+        }
+        next[outIdx] = inAddr;
+
+        for (uint i = 0; i < next.length; i++) {
+            if (!_containsAddress(target, next[i])) {
+                moreSteps = true;
+                break;
+            }
+        }
+        return (next, moreSteps);
     }
 
     function _activateCandidate(address candidate) internal returns (bool) {

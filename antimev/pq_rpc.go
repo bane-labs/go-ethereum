@@ -13,30 +13,19 @@ import (
 	"golang.org/x/crypto/sha3"
 )
 
-const (
-	// PQPreEpochSwitchWindow is the number of blocks before nextEpochStartHeight
-	// during which TxPool rejects newly incoming envelopes encrypted for the
-	// outgoing epoch and clients are instructed to encrypt for pendingRound.
-	PQPreEpochSwitchWindow uint64 = 10
-)
-
 var (
 	ErrInvalidPQUploadAuth = errors.New("invalid PQ upload authorization signature")
-	ErrPQEpochRotation     = errors.New("PQ envelope targets outgoing epoch during pre-epoch rotation window")
+	ErrPQEpochRotation     = errors.New("PQ envelope epoch outside allowed decryptable window")
 )
 
 // PQCommitteeInfo is returned by eth_pqCommittee so wallets/dApps can fetch
-// the active (and pending, when available) ML-KEM-768 committee public keys.
+// the active ML-KEM-768 committee public keys.
 type PQCommitteeInfo struct {
 	CurrentRound         uint32          `json:"currentRound"`
-	PendingRound         uint32          `json:"pendingRound,omitempty"`
-	UsePending           bool            `json:"usePending"`
 	CommitteeID          common.Hash     `json:"committeeId"`
-	PendingCommitteeID   *common.Hash    `json:"pendingCommitteeId,omitempty"`
 	Threshold            int             `json:"threshold"`
 	Total                int             `json:"total"`
 	PubKeys              []hexutil.Bytes `json:"pubKeys"`
-	PendingPubKeys       []hexutil.Bytes `json:"pendingPubKeys,omitempty"`
 	NextEpochStartHeight uint64          `json:"nextEpochStartHeight"`
 }
 

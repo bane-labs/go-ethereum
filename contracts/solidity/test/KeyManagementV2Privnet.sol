@@ -256,27 +256,15 @@ contract KeyManagementV2Privnet is
     function onPersistV3() external {
         if (msg.sender != SYS_CALL) revert Errors.SideCallNotAllowed();
         uint targetHeight = IGovernance(GOV).nextEpochStartHeight();
+        if (block.number < targetHeight) return;
+
         uint n = IGovernance(GOV).consensusSize();
-
-        if (block.number >= targetHeight) {
-            uint nextRound = roundNumber + 1;
-            if (!_isPQRoundPacked(nextRound, n)) {
-                _tryPackPendingPQKeys(nextRound, n);
-            }
-            if (_isPQRoundPacked(nextRound, n)) {
-                _recordAndSetToNewRound(targetHeight);
-            } else {
-                _dropAndSetToLatestRound(targetHeight);
-            }
-            return;
-        }
-
-        uint periodDuration = IGovernance(GOV).sharePeriodDuration();
-        if (block.number + periodDuration >= targetHeight) {
-            uint nextRound = roundNumber + 1;
-            if (!_isPQRoundPacked(nextRound, n)) {
-                _tryPackPendingPQKeys(nextRound, n);
-            }
+        uint nextRound = roundNumber + 1;
+        _tryPackPendingPQKeys(nextRound, n);
+        if (_isPQRoundPacked(nextRound, n)) {
+            _recordAndSetToNewRound(targetHeight);
+        } else {
+            _dropAndSetToLatestRound(targetHeight);
         }
     }
 

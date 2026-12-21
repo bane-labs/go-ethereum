@@ -248,7 +248,7 @@ type ValidationOptionsWithState struct {
 
 	// ValidatePQEnvelope is an optional callback invoked for V2 post-quantum
 	// envelope transactions (0xfffffffe prefix, 76 bytes) to enforce PQSidecar
-	// availability, EnvelopeContext binding, and pre-epoch rotation rules.
+	// availability, EnvelopeContext binding, and decryptable epoch window rules.
 	ValidatePQEnvelope func(tx *types.Transaction, from common.Address) error
 }
 

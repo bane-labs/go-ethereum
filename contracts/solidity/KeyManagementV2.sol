@@ -389,39 +389,24 @@ contract KeyManagementV2 is GovProxyUpgradeable, IKeyManagementV2, IZKDKGV1 {
     }
 
     // onPersistV3 is called at the beginning of every block starting from
-    // NeoXPQAMEV fork (before Governance.onPersistV2). It replaces interactive
-    // BLS DKG with compact storage of the pending consensus nodes' ML-KEM-768
-    // public key hashes (n * 32 bytes = 224 bytes for n = 7, only 8 SSTOREs)
-    // in aggregatedCommitments[round], while immutable 1184-byte preimages live
-    // in pqKemByHash and are assembled on demand by getPQCommitteeBundle(round).
+    // NeoXPQAMEV fork (before Governance.onPersistV2). At each epoch boundary it
+    // replaces interactive BLS DKG with compact storage of the pending consensus
+    // nodes' latest ML-KEM-768 public key hashes (n * 32 bytes = 224 bytes for
+    // n = 7, only 8 SSTOREs) in aggregatedCommitments[round], while immutable
+    // 1184-byte preimages live in pqKemByHash and are assembled on demand by
+    // getPQCommitteeBundle(round).
     function onPersistV3() external {
         if (msg.sender != SYS_CALL) revert Errors.SideCallNotAllowed();
         uint targetHeight = IGovernance(GOV).nextEpochStartHeight();
+        if (block.number < targetHeight) return;
+
         uint n = IGovernance(GOV).consensusSize();
-
-        // If transitioning into a new epoch, ensure the next round's PQ KEM
-        // hash list is packed first (handles forks aligned on epoch boundaries).
-        if (block.number >= targetHeight) {
-            uint nextRound = roundNumber + 1;
-            if (!_isPQRoundPacked(nextRound, n)) {
-                _tryPackPendingPQKeys(nextRound, n);
-            }
-            if (_isPQRoundPacked(nextRound, n)) {
-                _recordAndSetToNewRound(targetHeight);
-            } else {
-                _dropAndSetToLatestRound(targetHeight);
-            }
-            return;
-        }
-
-        // During the pre-epoch share window, pre-populate aggregatedCommitments[roundNumber + 1]
-        // so clients can query the upcoming PQ committee before epoch rotation.
-        uint periodDuration = IGovernance(GOV).sharePeriodDuration();
-        if (block.number + periodDuration >= targetHeight) {
-            uint nextRound = roundNumber + 1;
-            if (!_isPQRoundPacked(nextRound, n)) {
-                _tryPackPendingPQKeys(nextRound, n);
-            }
+        uint nextRound = roundNumber + 1;
+        _tryPackPendingPQKeys(nextRound, n);
+        if (_isPQRoundPacked(nextRound, n)) {
+            _recordAndSetToNewRound(targetHeight);
+        } else {
+            _dropAndSetToLatestRound(targetHeight);
         }
     }
 

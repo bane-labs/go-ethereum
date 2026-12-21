@@ -46,8 +46,11 @@ interface IGovernance {
     // compute and update cached consensus group
     function onPersist() external;
 
-    // compute and update cached consensus group, with dkg
+    // compute and update cached consensus group, with dkg / staggered PQ rotation
     function onPersistV2() external;
+
+    // get target consensus elected for multi-step PQ rotation (empty when converged)
+    function getTargetConsensus() external view returns (address[] memory);
 
     // activate a candidate in election
     function activateCandidate(address candidate) external;
