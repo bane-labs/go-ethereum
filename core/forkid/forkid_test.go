@@ -445,3 +445,70 @@ func TestTimeBasedForkInGenesis(t *testing.T) {
 		}
 	}
 }
+
+// TestNeoXPQAMEVTimeForkID verifies that scheduling NeoXPQAMEVTime alongside
+// AmsterdamTime preserves EIP-2124 ForkID compatibility with pre-existing
+// time-based forks and deduplicates identical timestamps automatically.
+func TestNeoXPQAMEVTimeForkID(t *testing.T) {
+	u64 := func(v uint64) *uint64 { return &v }
+	genesis := types.NewBlockWithHeader(&types.Header{Time: 1700000000})
+
+	baseCfg := func(pqTime *uint64) *params.ChainConfig {
+		return &params.ChainConfig{
+			ChainID:             big.NewInt(47763),
+			HomesteadBlock:      big.NewInt(0),
+			EIP150Block:         big.NewInt(0),
+			EIP155Block:         big.NewInt(0),
+			EIP158Block:         big.NewInt(0),
+			EIP170Block:         big.NewInt(0),
+			ByzantiumBlock:      big.NewInt(0),
+			ConstantinopleBlock: big.NewInt(0),
+			PetersburgBlock:     big.NewInt(0),
+			IstanbulBlock:       big.NewInt(0),
+			BerlinBlock:         big.NewInt(0),
+			LondonBlock:         big.NewInt(0),
+			ShanghaiTime:        u64(0),
+			NeoXDKGBlock:        big.NewInt(100),
+			NeoXAMEVBlock:       big.NewInt(200),
+			NeoXEthSigBlock:     big.NewInt(300),
+			CancunTime:          u64(1710000000),
+			PragueTime:          u64(1720000000),
+			OsakaTime:           u64(1730000000),
+			AmsterdamTime:       u64(1740000000),
+			NeoXPQAMEVTime:      pqTime,
+			BlobScheduleConfig:  params.DefaultBlobSchedule,
+		}
+	}
+
+	cfgWithPQ := baseCfg(u64(1740000000))
+	cfgNoPQ := baseCfg(nil)
+
+	if err := cfgWithPQ.CheckConfigForkOrder(); err != nil {
+		t.Fatalf("CheckConfigForkOrder failed: %v", err)
+	}
+	// Before Amsterdam/NeoXPQAMEV (head after Osaka): ForkID must include all passed
+	// time forks and announce Next = 1740000000, matching cfgNoPQ identically.
+	prePQ := NewID(cfgWithPQ, genesis, 1000, 1735000000)
+	preNoPQ := NewID(cfgNoPQ, genesis, 1000, 1735000000)
+	if prePQ != preNoPQ || prePQ.Next != 1740000000 {
+		t.Fatalf("pre-fork ForkID mismatch: withPQ=%+v noPQ=%+v", prePQ, preNoPQ)
+	}
+	// At/after Amsterdam/NeoXPQAMEV: identical timestamp is deduplicated cleanly.
+	postPQ := NewID(cfgWithPQ, genesis, 1001, 1740000000)
+	postNoPQ := NewID(cfgNoPQ, genesis, 1001, 1740000000)
+	if postPQ != postNoPQ || postPQ.Next != 0 {
+		t.Fatalf("post-fork ForkID mismatch: withPQ=%+v noPQ=%+v", postPQ, postNoPQ)
+	}
+	// Filter on existing pre-upgrade node (unaware of Amsterdam/NeoXPQAMEV) must accept
+	// upgraded node before 1740000000 and reject after 1740000000.
+	cfgOld := baseCfg(nil)
+	cfgOld.AmsterdamTime = nil
+	oldFilterPre := newFilter(cfgOld, genesis, func() (uint64, uint64) { return 1000, 1735000000 })
+	if err := oldFilterPre(prePQ); err != nil {
+		t.Fatalf("pre-upgrade peer rejected upgraded node before fork: %v", err)
+	}
+	oldFilterPost := newFilter(cfgOld, genesis, func() (uint64, uint64) { return 1001, 1740000000 })
+	if err := oldFilterPost(postPQ); err != ErrLocalIncompatibleOrStale {
+		t.Fatalf("pre-upgrade peer should reject post-fork node, got %v", err)
+	}
+}

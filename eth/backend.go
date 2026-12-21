@@ -683,7 +683,7 @@ func (s *Ethereum) StartMining() error {
 				return fmt.Errorf("signer missing: %v", err)
 			}
 			head := s.blockchain.CurrentHeader()
-			isPQActive := head != nil && s.blockchain.Config().IsNeoXPQAMEV(head.Number)
+			isPQActive := head != nil && s.blockchain.Config().IsNeoXPQAMEV(head.Number, head.Time)
 			if isPQActive {
 				if s.pqKeystore == nil || !s.pqKeystore.IsLoaded() {
 					return fmt.Errorf("standalone PQ antimev keystore is not unlocked")

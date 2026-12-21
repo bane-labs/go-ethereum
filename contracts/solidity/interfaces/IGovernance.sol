@@ -64,6 +64,9 @@ interface IGovernance {
     // get share period duration
     function sharePeriodDuration() external view returns (uint);
 
+    // get the start height of current epoch
+    function currentEpochStartHeight() external view returns (uint);
+
     // get the start height of next epoch
     function nextEpochStartHeight() external view returns (uint);
 }

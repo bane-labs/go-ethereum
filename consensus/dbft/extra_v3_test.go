@@ -132,22 +132,24 @@ func TestExtraV3DeterministicBlockHashAndLastCommit(t *testing.T) {
 	nextConsensus := dbftutil.GetNextConsensusHash(addrs)
 	coinbase := common.HexToAddress("0x1212000000000000000000000000000000000003")
 
+	now := uint64(time.Now().Unix())
+	forkTime := now - 29
 	cfg := &params.ChainConfig{
-		ChainID:         big.NewInt(12345),
-		HomesteadBlock:  big.NewInt(0),
-		EIP150Block:     big.NewInt(0),
-		EIP155Block:     big.NewInt(0),
-		EIP158Block:     big.NewInt(0),
-		ByzantiumBlock:  big.NewInt(0),
+		ChainID:             big.NewInt(12345),
+		HomesteadBlock:      big.NewInt(0),
+		EIP150Block:         big.NewInt(0),
+		EIP155Block:         big.NewInt(0),
+		EIP158Block:         big.NewInt(0),
+		ByzantiumBlock:      big.NewInt(0),
 		ConstantinopleBlock: big.NewInt(0),
-		PetersburgBlock: big.NewInt(0),
-		IstanbulBlock:   big.NewInt(0),
-		BerlinBlock:     big.NewInt(0),
-		LondonBlock:     big.NewInt(0),
-		NeoXDKGBlock:    big.NewInt(0),
-		NeoXAMEVBlock:   big.NewInt(15),
-		NeoXEthSigBlock: big.NewInt(15),
-		NeoXPQAMEVBlock: big.NewInt(forkBlock),
+		PetersburgBlock:     big.NewInt(0),
+		IstanbulBlock:       big.NewInt(0),
+		BerlinBlock:         big.NewInt(0),
+		LondonBlock:         big.NewInt(0),
+		NeoXDKGBlock:        big.NewInt(0),
+		NeoXAMEVBlock:       big.NewInt(15),
+		NeoXEthSigBlock:     big.NewInt(15),
+		NeoXPQAMEVTime:      &forkTime,
 		DBFT: &params.DBFTConfig{
 			SecondsPerBlock:   2,
 			StandByValidators: addrs,
@@ -177,7 +179,7 @@ func TestExtraV3DeterministicBlockHashAndLastCommit(t *testing.T) {
 		Difficulty: new(big.Int).Set(diffInTurn),
 		Number:     big.NewInt(forkBlock - 1),
 		GasLimit:   30_000_000,
-		Time:       uint64(time.Now().Unix()) - 30,
+		Time:       now - 30,
 		Extra:      extra59,
 		MixDigest:  common.Hash{},
 		BaseFee:    big.NewInt(params.InitialBaseFee),

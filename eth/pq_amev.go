@@ -87,7 +87,7 @@ func (b *EthAPIBackend) getPQCommitteeByRound(ctx context.Context, round uint32)
 // PQCommittee implements eth_pqCommittee.
 func (b *EthAPIBackend) PQCommittee(ctx context.Context) (*antimev.PQCommitteeInfo, error) {
 	head := b.CurrentHeader()
-	if head == nil || !b.ChainConfig().IsNeoXPQAMEV(head.Number) {
+	if head == nil || !b.ChainConfig().IsNeoXPQAMEV(head.Number, head.Time) {
 		return nil, errPQAMEVNotActive
 	}
 	currentRound, err := b.getPQRound(ctx)
@@ -122,7 +122,7 @@ func (b *EthAPIBackend) PQCommittee(ctx context.Context) (*antimev.PQCommitteeIn
 // executing MPCitH-VE verification.
 func (b *EthAPIBackend) UploadPQEnvelope(ctx context.Context, args antimev.UploadPQEnvelopeArgs) (common.Hash, error) {
 	head := b.CurrentHeader()
-	if head == nil || !b.ChainConfig().IsNeoXPQAMEV(head.Number) {
+	if head == nil || !b.ChainConfig().IsNeoXPQAMEV(head.Number, head.Time) {
 		return common.Hash{}, errPQAMEVNotActive
 	}
 	if len(args.Sidecar) == 0 || len(args.Sidecar) > antimev.MaxPQSidecarSize {
@@ -217,7 +217,7 @@ func (b *EthAPIBackend) UploadPQEnvelope(ctx context.Context, args antimev.Uploa
 // unbacked V2 PQ Envelope transactions before they enter the mempool.
 func (eth *Ethereum) validatePQEnvelopeTx(tx *types.Transaction, from common.Address) error {
 	head := eth.blockchain.CurrentHeader()
-	if head == nil || !eth.blockchain.Config().IsNeoXPQAMEV(head.Number) {
+	if head == nil || !eth.blockchain.Config().IsNeoXPQAMEV(head.Number, head.Time) {
 		return errPQAMEVNotActive
 	}
 	hdr, err := antimev.DecodeEnvelopeV2(tx)

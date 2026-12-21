@@ -117,12 +117,12 @@ func (c *DBFT) handleDKG(snapshot *snapshot, keystore *antimev.KeyStore, h *type
 	// Once NeoXPQAMEV is active, interactive BLS DKG is completely replaced by
 	// stateless ML-KEM-768 key registration and onPersistV3 bundle packing using
 	// the standalone PQKeyStore (legacy antimev-keystore is no longer required).
-	if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number) {
+	if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number, h.Time) {
 		return c.handlePQKeySync(snapshot, h, state, suspended)
 	}
-	// Pre-fork readiness: if NeoXPQAMEVBlock is scheduled and the standalone
+	// Pre-fork readiness: if NeoXPQAMEVTime is scheduled and the standalone
 	// PQKeyStore is unlocked, proactively register its ML-KEM-768 public key.
-	if !suspended && c.chain != nil && c.chain.Config().NeoXPQAMEVBlock != nil {
+	if !suspended && c.chain != nil && c.chain.Config().NeoXPQAMEVTime != nil {
 		c.lock.RLock()
 		pqKS := c.pqKeystore
 		c.lock.RUnlock()

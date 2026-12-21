@@ -394,19 +394,33 @@ contract KeyManagementV2 is GovProxyUpgradeable, IKeyManagementV2, IZKDKGV1 {
     // nodes' latest ML-KEM-768 public key hashes (n * 32 bytes = 224 bytes for
     // n = 7, only 8 SSTOREs) in aggregatedCommitments[round], while immutable
     // 1184-byte preimages live in pqKemByHash and are assembled on demand by
-    // getPQCommitteeBundle(round).
+    // getPQCommitteeBundle(round). If NeoXPQAMEVTime activates mid-epoch or at
+    // genesis (before the next epoch boundary) while the active round is not yet
+    // a PQ round, it immediately bootstraps a PQ round from currentConsensus.
     function onPersistV3() external {
         if (msg.sender != SYS_CALL) revert Errors.SideCallNotAllowed();
         uint targetHeight = IGovernance(GOV).nextEpochStartHeight();
-        if (block.number < targetHeight) return;
-
         uint n = IGovernance(GOV).consensusSize();
-        uint nextRound = roundNumber + 1;
-        _tryPackPendingPQKeys(nextRound, n);
-        if (_isPQRoundPacked(nextRound, n)) {
-            _recordAndSetToNewRound(targetHeight);
-        } else {
-            _dropAndSetToLatestRound(targetHeight);
+
+        if (block.number >= targetHeight) {
+            uint nextRound = roundNumber + 1;
+            _tryPackPQKeys(nextRound, IGovernance(GOV).getPendingConsensus(), n);
+            if (_isPQRoundPacked(nextRound, n)) {
+                _recordAndSetToNewRound(targetHeight);
+            } else {
+                _dropAndSetToLatestRound(targetHeight);
+            }
+            return;
+        }
+
+        if (roundNumber == 0 || !_isPQRoundPacked(roundNumber, n)) {
+            uint nextRound = roundNumber + 1;
+            _tryPackPQKeys(nextRound, IGovernance(GOV).getCurrentConsensus(), n);
+            if (_isPQRoundPacked(nextRound, n)) {
+                uint epochStart = IGovernance(GOV).currentEpochStartHeight();
+                roundNumberOfEpochs[epochStart] = nextRound;
+                roundNumber = nextRound;
+            }
         }
     }
 
@@ -425,15 +439,17 @@ contract KeyManagementV2 is GovProxyUpgradeable, IKeyManagementV2, IZKDKGV1 {
         return pqKemByHash[firstHash].length == PQ_KEM_PK_SIZE;
     }
 
-    function _tryPackPendingPQKeys(uint round, uint n) internal {
-        address[] memory pendingConsensus = IGovernance(GOV)
-            .getPendingConsensus();
-        if (pendingConsensus.length != n || n == 0) {
+    function _tryPackPQKeys(
+        uint round,
+        address[] memory consensus,
+        uint n
+    ) internal {
+        if (consensus.length != n || n == 0) {
             return;
         }
         bytes memory packedHashes = new bytes(n * 32);
         for (uint i = 0; i < n; i++) {
-            bytes32 keyHash = pqKemKeyHashes[pendingConsensus[i]];
+            bytes32 keyHash = pqKemKeyHashes[consensus[i]];
             if (keyHash == bytes32(0)) {
                 return;
             }

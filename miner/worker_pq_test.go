@@ -19,8 +19,9 @@ import (
 
 func TestMinerSkipsOrphanedV2PQEnvelope(t *testing.T) {
 	cfg := *params.TestChainConfig
+	zero := uint64(0)
 	cfg.NeoXAMEVBlock = big.NewInt(0)
-	cfg.NeoXPQAMEVBlock = big.NewInt(0)
+	cfg.NeoXPQAMEVTime = &zero
 
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -84,8 +85,9 @@ func TestMinerSkipsOrphanedV2PQEnvelope(t *testing.T) {
 
 func TestMinerPQEnvelopeEpochWindow(t *testing.T) {
 	cfg := *params.TestChainConfig
+	zero := uint64(0)
 	cfg.NeoXAMEVBlock = big.NewInt(0)
-	cfg.NeoXPQAMEVBlock = big.NewInt(0)
+	cfg.NeoXPQAMEVTime = &zero
 
 	key, err := crypto.GenerateKey()
 	if err != nil {
