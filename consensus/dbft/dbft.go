@@ -89,6 +89,10 @@ const (
 	// First DKG round setups sharing key, second DKG round setups resharing key, hence resharing
 	// key may be used for decryption starting from the second round.
 	crossEpochDecryptionStartRound = 2
+	// allowedFutureProposalTimeSeconds is the maximum seconds from current time
+	// allowed for an unsealed consensus proposal before backups reject it and
+	// trigger a view change.
+	allowedFutureProposalTimeSeconds = uint64(2)
 )
 
 // Various error messages to mark blocks invalid. These should be private to
@@ -1734,8 +1738,10 @@ func (c *DBFT) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 	}
 	number := header.Number.Uint64()
 
-	// Don't waste time checking blocks from the future.
-	if isSealed && header.Time > uint64(time.Now().Unix()) {
+	// Reject unsealed consensus proposals whose timestamp is too far ahead of the
+	// local clock so backups trigger a view change. Sealed blocks are validated
+	// deterministically via their 2f+1 consensus seal without local wall-clock bounds.
+	if !isSealed && isFutureProposalTimestamp(header.Time, uint64(time.Now().Unix())) {
 		return consensus.ErrFutureBlock
 	}
 
@@ -1942,6 +1948,12 @@ func (c *DBFT) verifyCascadingFields(chain consensus.ChainHeaderReader, header *
 // against parentTime under cfg (strictly greater from Amsterdam onward).
 func isInvalidTimestamp(cfg *params.ChainConfig, header *types.Header, parentTime uint64) bool {
 	return header.Time < parentTime || (cfg.IsAmsterdam(header.Number, header.Time) && header.Time == parentTime)
+}
+
+// isFutureProposalTimestamp reports whether an unsealed proposal's timestamp
+// exceeds now by more than allowedFutureProposalTimeSeconds.
+func isFutureProposalTimestamp(headerTime, now uint64) bool {
+	return headerTime > now+allowedFutureProposalTimeSeconds
 }
 
 // VerifyUncles implements consensus.Engine, always returning an error for any
