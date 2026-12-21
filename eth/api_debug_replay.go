@@ -176,7 +176,7 @@ func (api *DebugAPI) replayBuild(ctx context.Context, block *types.Block, stated
 		}
 		receipts = append(receipts, receipt)
 		if tx.Type() == types.BlobTxType && header.BlobGasUsed != nil {
-			*header.BlobGasUsed += receipt.BlobGasUsed
+			*header.BlobGasUsed += tx.BlobGas()
 		}
 		tcount++
 		blockAL.Merge(txBal)
@@ -199,6 +199,9 @@ func (api *DebugAPI) replayBuild(ctx context.Context, block *types.Block, stated
 	}
 	bc.Engine().Finalize(bc, header, statedb, &body)
 	root := statedb.IntermediateRoot(evm.GetRules())
+	if err := receipts.DeriveFields(config, blockHash, block.NumberU64(), block.Time(), block.BaseFee(), evm.Context.BlobBaseFee, committed); err != nil {
+		return nil, nil, 0, common.Hash{}, fmt.Errorf("could not derive receipt fields: %w", err)
+	}
 
 	return blockAL.ToEncodingObj(), receipts, gp.Used(), root, nil
 }
