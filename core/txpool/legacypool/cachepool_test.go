@@ -458,3 +458,40 @@ func TestCachePoolStatusCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestCachePoolEvictsNonEOASender(t *testing.T) {
+	t.Parallel()
+
+	pool, key := setupCachePool()
+	defer pool.Close()
+
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	testCachePoolAddBalance(pool, addr, big.NewInt(1_000_000))
+
+	txs := types.Transactions{
+		transaction(0, 100000, key),
+		transaction(1, 100000, key),
+	}
+	errs := pool.Add(txs, true)
+	for _, err := range errs {
+		require.ErrorIs(t, err, ErrTxPoolCached)
+	}
+	require.Equal(t, 2, pool.stats())
+
+	// EIP-7702 delegation keeps ECDSA signing enabled, so txs must stay cached.
+	pool.mu.Lock()
+	pool.currentState.SetCode(addr, types.AddressToEIP7702Delegation(common.HexToAddress("0x1234")), tracing.CodeChangeUnspecified)
+	pool.demoteUnexecutables()
+	pool.mu.Unlock()
+	require.Equal(t, 2, pool.stats())
+	require.NoError(t, validateCachePoolInternals(pool))
+
+	// EIP-7851 delegation disables ECDSA signing, so cached txs must be evicted.
+	pool.mu.Lock()
+	pool.currentState.SetCode(addr, types.AddressToEIP7851Delegation(common.HexToAddress("0x1234")), tracing.CodeChangeUnspecified)
+	pool.demoteUnexecutables()
+	pool.mu.Unlock()
+	require.Equal(t, 0, pool.stats())
+	require.Nil(t, pool.GetCachedTransaction(0, addr))
+	require.NoError(t, validateCachePoolInternals(pool))
+}

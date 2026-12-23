@@ -785,12 +785,16 @@ func (pool *CachePool) demoteUnexecutables() {
 	for addr, list := range pool.cached {
 		nonce := pool.currentState.GetNonce(addr)
 
-		// Drop all transactions that are deemed too old (low nonce)
+		// Drop all transactions that are deemed too old (low nonce), and all of
+		// them if the sender can no longer send transactions
 		olds := list.Forward(nonce)
+		if !txpool.IsEOA(pool.currentState, addr) {
+			olds = append(olds, list.Cap(0)...)
+		}
 		for _, tx := range olds {
 			hash := tx.Hash()
 			pool.all.Remove(hash)
-			log.Trace("Removed old cached transaction", "hash", hash)
+			log.Trace("Removed unexecutable cached transaction", "hash", hash)
 		}
 		// Drop all transactions that are too costly (low balance or out of gas), and queue any invalids back for later
 		balance := pool.currentState.GetBalance(addr)
