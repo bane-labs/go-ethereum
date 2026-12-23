@@ -1,10 +1,12 @@
 package miner
 
 import (
+	"context"
 	"math/big"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/clique"
@@ -261,4 +263,82 @@ func createMiner(t *testing.T) (*Miner, *mockDownloader, func(skipMiner bool)) {
 		}
 	}
 	return miner, downloader, cleanup
+}
+
+type mockNullBlobsEngineAPI struct{}
+
+func (api *mockNullBlobsEngineAPI) GetBlobsV3(_ []common.Hash) (engine.BlobAndProofListV2, error) {
+	return nil, nil
+}
+
+func (api *mockNullBlobsEngineAPI) GetBlobsV1(_ []common.Hash) (engine.BlobAndProofListV1, error) {
+	return nil, nil
+}
+
+func TestFetchBlobsNullResponse(t *testing.T) {
+	t.Parallel()
+
+	srv := rpc.NewServer()
+	if err := srv.RegisterName("engine", &mockNullBlobsEngineAPI{}); err != nil {
+		t.Fatalf("failed to register mock engine api: %v", err)
+	}
+	defer srv.Stop()
+
+	client := rpc.DialInProc(srv)
+	defer client.Close()
+
+	hashes := []common.Hash{{0x01}, {0x02}}
+
+	for _, tc := range []struct {
+		name      string
+		osakaTime *uint64
+	}{
+		{name: "osaka_getBlobsV3", osakaTime: new(uint64)},
+		{name: "pre_osaka_getBlobsV1", osakaTime: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chainDB := rawdb.NewMemoryDatabase()
+			tdb := triedb.NewDatabase(chainDB, nil)
+			genesis := minerTestGenesisBlock(15, 11_500_000, common.HexToAddress("12345"))
+			genesis.Config.OsakaTime = tc.osakaTime
+			if tc.osakaTime != nil {
+				genesis.Config.ShanghaiTime = new(uint64)
+				genesis.Config.CancunTime = new(uint64)
+				genesis.Config.PragueTime = new(uint64)
+				genesis.Config.BlobScheduleConfig = params.DefaultBlobSchedule
+			} else {
+				genesis.Config.BPO1Time = nil
+				genesis.Config.BPO2Time = nil
+				genesis.Config.AmsterdamTime = nil
+				genesis.Config.BogotaTime = nil
+			}
+			chainConfig, _, _, err := core.SetupGenesisBlock(chainDB, tdb, genesis)
+			if err != nil {
+				t.Fatalf("failed to setup genesis: %v", err)
+			}
+			eng := clique.New(chainConfig.Clique, chainDB)
+			bc, err := core.NewBlockChain(chainDB, genesis, eng, nil)
+			if err != nil {
+				t.Fatalf("failed to create chain: %v", err)
+			}
+			defer func() {
+				bc.Stop()
+				eng.Close()
+			}()
+
+			w := &worker{
+				ctx:         context.Background(),
+				chain:       bc,
+				chainConfig: chainConfig,
+				rpc:         client,
+			}
+			bundle, missing := w.fetchBlobs(hashes)
+			if bundle != nil {
+				t.Fatalf("expected nil bundle on null response, got %+v", bundle)
+			}
+			if len(missing) != len(hashes) || missing[0] != hashes[0] || missing[1] != hashes[1] {
+				t.Fatalf("missing hashes mismatch: have %v, want %v", missing, hashes)
+			}
+		})
+	}
 }
