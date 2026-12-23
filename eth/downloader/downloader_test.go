@@ -604,9 +604,11 @@ func testCanonSync(t *testing.T, protocol uint, mode SyncMode) {
 }
 
 func TestCanonicalSynchronisationSnapV2(t *testing.T) {
-	const forkBlock = 8 // BlockGen advances timestamps by ten seconds per block.
+	// Keep the initial head at least fsMinFullBlocks*2 so syncToHead does not
+	// fall back to full sync before validating the snap/2 pivot.
+	forkBlock := fsMinFullBlocks + 8 // BlockGen advances timestamps by ten seconds per block.
 	var (
-		gspec, blocks = makeBALChain(fsMinFullBlocks+forkBlock, 10*forkBlock)
+		gspec, blocks = makeBALChain(fsMinFullBlocks+forkBlock, uint64(10*forkBlock))
 		engine        = beacon.New(ethash.NewFaker())
 		success       = make(chan struct{})
 		tester        = newTesterWithGenesis(t, SnapSync, func() { close(success) }, true, gspec, engine)
@@ -661,7 +663,7 @@ func TestCanonicalSynchronisationSnapV2(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("failed to sync after reaching an Amsterdam pivot")
 	}
-	if pivot := rawdb.ReadLastPivotNumber(tester.db); pivot == nil || *pivot != forkBlock {
+	if pivot := rawdb.ReadLastPivotNumber(tester.db); pivot == nil || *pivot != uint64(forkBlock) {
 		t.Fatalf("unexpected state sync pivot, want block %d", forkBlock)
 	}
 }
