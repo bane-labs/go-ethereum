@@ -526,6 +526,9 @@ func (w *worker) fetchBlobs(hashes []common.Hash) (*engine.BlobsBundle, []common
 			log.Error("Failed to fetch blobs", "err", err)
 			return nil, hashes
 		}
+		if len(resp) != len(hashes) {
+			return nil, hashes
+		}
 		for i, res := range resp {
 			if res == nil {
 				missing = append(missing, hashes[i])
@@ -540,6 +543,9 @@ func (w *worker) fetchBlobs(hashes []common.Hash) (*engine.BlobsBundle, []common
 		err := w.rpc.CallContext(w.ctx, &resp, "engine_getBlobsV1", hashes)
 		if err != nil {
 			log.Error("Failed to fetch blobs", "err", err)
+			return nil, hashes
+		}
+		if len(resp) != len(hashes) {
 			return nil, hashes
 		}
 		for i, res := range resp {
