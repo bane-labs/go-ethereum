@@ -2886,3 +2886,39 @@ func BenchmarkTruncatePending(b *testing.B) {
 		b.Fatalf("pending %d, want %d", pending, total)
 	}
 }
+
+func TestResetStaticResetsPendingSize(t *testing.T) {
+	t.Parallel()
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	blockchain := newTestBlockChain(params.TestChainConfig, 10_000_000, statedb, new(event.Feed))
+
+	cfg := testTxPoolConfig
+	cfg.AccountSlots = 2
+	cfg.GlobalSlots = 2
+
+	pool := NewStatic(cfg, blockchain)
+	if err := pool.InitStatic(1, blockchain.CurrentBlock(), statedb, newReserver(), true); err != nil {
+		t.Fatalf("failed to init static pool: %v", err)
+	}
+
+	key, _ := crypto.GenerateKey()
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	pool.currentState.AddBalance(addr, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+
+	for nonce := uint64(0); nonce < cfg.AccountSlots+2; nonce++ {
+		tx := transaction(nonce, 100000, key)
+		pool.promoteTx(addr, tx.Hash(), tx)
+	}
+	if pool.size.total == 0 || len(pool.size.heavy) == 0 {
+		t.Fatalf("expected non-empty pending size before reset, got total=%d heavy=%d", pool.size.total, len(pool.size.heavy))
+	}
+
+	pool.ResetStatic()
+
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internals inconsistent after ResetStatic: %v", err)
+	}
+	// Ensure truncatePending does not panic on stale heavy accounts.
+	pool.truncatePending()
+}

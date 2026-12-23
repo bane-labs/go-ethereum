@@ -311,7 +311,6 @@ func NewStatic(config Config, chain BlockChain) *LegacyPool {
 		chain:       chain,
 		chainconfig: chain.Config(),
 		signer:      types.LatestSigner(chain.Config()),
-		size:        newPendingSize(config.AccountSlots),
 	}
 	pool.setEmptyLists()
 	return pool
@@ -402,6 +401,7 @@ func (pool *LegacyPool) ResetStatic() {
 // setEmptyLists sets all transaction records of the pool to empty.
 func (pool *LegacyPool) setEmptyLists() {
 	pool.pending = make(map[common.Address]*list)
+	pool.size = newPendingSize(pool.config.AccountSlots)
 	pool.queue = newQueue(pool.config, pool.signer)
 	pool.all = newLookup()
 	pool.priced = newPricedList(pool.all)
