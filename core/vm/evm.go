@@ -720,7 +720,7 @@ func (evm *EVM) Create2(caller common.Address, code []byte, gas GasBudget, endow
 
 // isBlacklistedDelegation checks if the address delegates to blacklisted target address.
 func (evm *EVM) isBlacklistedDelegation(addr common.Address) bool {
-	target, ok := types.ParseDelegation(evm.StateDB.GetCode(addr))
+	target, ok := types.ParseDelegationForFork(evm.StateDB.GetCode(addr), evm.chainRules.IsBogota)
 	return ok && evm.StateDB.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(target)) != (common.Hash{})
 }
 
