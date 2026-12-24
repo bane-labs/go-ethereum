@@ -33,6 +33,12 @@ type Block struct {
 	// constructed Block.
 	state    *state.StateDB
 	receipts types.Receipts
+
+	// pqSidecarHashes records the SHA3-256 sidecar hashes of all V2 PQ Envelopes
+	// from the pre-decryption PreBlock so processBlockCb can release their
+	// PQSidecarPool quota after confirmation even after decryption replaces
+	// envelopes with inner transactions.
+	pqSidecarHashes []common.Hash
 }
 
 // PrevHash implements [dbft.Block] interface.

@@ -107,7 +107,6 @@ func (s *snapshot) reset() {
 func (c *DBFT) handleDKG(snapshot *snapshot, keystore *antimev.KeyStore, h *types.Header, state *state.StateDB, suspended bool) error {
 	currentHeight := h.Number.Uint64()
 	taskList := make(taskList, 0)
-	amevAddress := keystore.Address()
 	if state == nil {
 		s, err := c.chain.StateAt(h.Root, h.Number, h.Time)
 		if err != nil {
@@ -115,6 +114,24 @@ func (c *DBFT) handleDKG(snapshot *snapshot, keystore *antimev.KeyStore, h *type
 		}
 		state = s
 	}
+	// Once NeoXPQAMEV is active, interactive BLS DKG is completely replaced by
+	// stateless ML-KEM-768 key registration and onPersistV3 bundle packing using
+	// the standalone PQKeyStore (legacy antimev-keystore is no longer required).
+	if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number) {
+		return c.handlePQKeySync(snapshot, h, state, suspended)
+	}
+	// Pre-fork readiness: if NeoXPQAMEVBlock is scheduled and the standalone
+	// PQKeyStore is unlocked, proactively register its ML-KEM-768 public key.
+	if !suspended && c.chain != nil && c.chain.Config().NeoXPQAMEVBlock != nil {
+		c.lock.RLock()
+		pqKS := c.pqKeystore
+		c.lock.RUnlock()
+		c.maybeRegisterPQKemKey(pqKS, h, state)
+	}
+	if keystore == nil {
+		return nil
+	}
+	amevAddress := keystore.Address()
 	epochDuration, err := getEpochDuration(c.backend, state, h)
 	if err != nil {
 		return fmt.Errorf("failed to fetch epoch duration: %v", err)
@@ -410,7 +427,10 @@ executeLoop:
 				sevenMsgPK   *groth16.ProvingKey
 			)
 			c.lock.RLock()
-			sender := c.amevKeystore.Address()
+			sender := c.signer
+			if c.amevKeystore != nil {
+				sender = c.amevKeystore.Address()
+			}
 			c.lock.RUnlock()
 
 			// Handle new tasks immediately but one by one.

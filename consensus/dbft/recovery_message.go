@@ -2,6 +2,7 @@ package dbft
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 
@@ -270,6 +271,15 @@ func (m *recoveryMessage) DecodeRLP(s *rlp.Stream) error {
 	// Perform some validity checks.
 	if aux.PrepareRequest != nil && aux.PrepareRequest.Type != prepareRequestType {
 		return errors.New("recovery message PrepareRequest has wrong type")
+	}
+	for i, pc := range aux.PreCommitPayloads {
+		if pc == nil {
+			return fmt.Errorf("recovery message PreCommitPayloads[%d] is nil", i)
+		}
+		tmp := &preCommit{dataExt: pc.Data}
+		if err := tmp.decodeCached(); err != nil {
+			return fmt.Errorf("recovery message PreCommitPayloads[%d] has invalid data: %w", i, err)
+		}
 	}
 
 	m.PreparationPayloads = aux.PreparationPayloads

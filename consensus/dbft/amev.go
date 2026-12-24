@@ -8,8 +8,8 @@ import (
 	"github.com/ethereum/go-ethereum/crypto/tpke"
 )
 
-// envelopeData is a structure used for Envelope transaction's data serialization.
-type envelopeData struct {
+// envelopeDataV1 holds decoded legacy V1 BLS12-381 Envelope transaction data (0xffffffff).
+type envelopeDataV1 struct {
 	// index is an index of the corresponding Envelope transaction in the block. This
 	// field should be filled in during Envelope parsing and is not included into
 	// serialized Envelope bytes.
@@ -26,27 +26,27 @@ type envelopeData struct {
 	encryptedMsg []byte
 }
 
-// decodeEnvelopeData decodes envelopeData from the provided slice. It's a no-op to
-// pass not an Envelope's data.
-func decodeEnvelopeData(buf []byte) (envelopeData, error) {
+// decodeEnvelopeDataV1 decodes legacy V1 BLS envelopeDataV1 from the provided slice.
+// It's a no-op to pass not a V1 Envelope's data.
+func decodeEnvelopeDataV1(buf []byte) (envelopeDataV1, error) {
 	var (
 		key              = new(tpke.CipherText)
 		keyOffset        = antimev.EncryptedDataPrefixLen + antimev.EncryptedDataRoundLen + antimev.EncryptedDataGasLen + antimev.EncryptedDataHashLen
 		cipherTextOffset = keyOffset + tpke.CipherTextSize
 	)
-	// It's guaranteed by Envelope definition that buf has a proper length.
+	// It's guaranteed by Envelope V1 definition that buf has a proper length.
 	_, err := key.FromBytes(buf[keyOffset:cipherTextOffset])
 	if err != nil {
-		return envelopeData{}, fmt.Errorf("failed to decode TPKE cipher text: %w", err)
+		return envelopeDataV1{}, fmt.Errorf("failed to decode TPKE cipher text: %w", err)
 	}
 	if err := key.Verify(); err != nil {
-		return envelopeData{}, fmt.Errorf("invalid TPKE cipher text commitment: %w", err)
+		return envelopeDataV1{}, fmt.Errorf("invalid TPKE cipher text commitment: %w", err)
 	}
 	round := binary.BigEndian.Uint32(buf[antimev.EncryptedDataPrefixLen:keyOffset])
 	if round == 0 {
-		return envelopeData{}, fmt.Errorf("invalid TPKE cipher text: invalid round %d", round)
+		return envelopeDataV1{}, fmt.Errorf("invalid TPKE cipher text: invalid round %d", round)
 	}
-	return envelopeData{
+	return envelopeDataV1{
 		prefix:       buf[:antimev.EncryptedDataPrefixLen],
 		dkgRound:     round,
 		encryptedKey: key,
