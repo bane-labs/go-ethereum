@@ -1395,7 +1395,9 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 						receipts = append(receipts, receipt)
 						allLogs = append(allLogs, receipt.Logs...)
 						blockAccessList.Merge(bal)
-						blobGasUsed += receipt.BlobGasUsed
+						if tx.Type() == types.BlobTxType {
+							blobGasUsed += tx.BlobGas()
+						}
 					}
 				} else {
 					// Drop following transactions from this account.
