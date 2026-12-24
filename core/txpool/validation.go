@@ -253,6 +253,11 @@ type ValidationOptionsWithState struct {
 	// ExistingCost is a mandatory callback to retrieve an already pooled
 	// transaction's cost with the given nonce to check for overdrafts.
 	ExistingCost func(addr common.Address, nonce uint64) *big.Int
+
+	// ValidatePQEnvelope is an optional callback invoked for V2 post-quantum
+	// envelope transactions (0xfffffffe prefix) to enforce PQSidecar
+	// availability, CiphertextHash/EnvelopeContext binding, and current-round epoch rules.
+	ValidatePQEnvelope func(tx *types.Transaction, from common.Address) error
 }
 
 // ValidateTransactionWithState is a helper method to check whether a transaction
@@ -301,6 +306,11 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 		// Add envelope fee on top of minGasTipCap check
 		var envelopeFee = opts.State.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetEnvelopeFeeStateHash()).Big()
 		minGasTipCap.Add(minGasTipCap, envelopeFee)
+		if antimev.IsEnvelopeV2(tx) && opts.ValidatePQEnvelope != nil {
+			if err := opts.ValidatePQEnvelope(tx, from); err != nil {
+				return err
+			}
+		}
 	}
 	effectiveTip := new(big.Int).Sub(tx.GasFeeCap(), baseFee)
 	if effectiveTip.Cmp(tx.GasTipCap()) > 0 {

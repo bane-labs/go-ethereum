@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	beaconfetch "github.com/ethereum/go-ethereum/beacon/impl/fetcher"
 	beaconSync "github.com/ethereum/go-ethereum/beacon/impl/synchronizer"
@@ -192,7 +193,8 @@ func testBroadcastMalformedBlock(t *testing.T, protocol uint) {
 
 // Test that a valid blob bundle is accepted and forwarded to the beacon notifier.
 type testBeaconNotifier struct {
-	bundle *engine.BlobsBundle
+	bundle     *engine.BlobsBundle
+	pqSidecars map[common.Hash]*antimev.PQSidecarEntry
 }
 
 func (n *testBeaconNotifier) StartSynchronizer(beaconSync.LightSyncFn) {}
@@ -207,6 +209,27 @@ func (n *testBeaconNotifier) GetBlob(common.Hash) (hexutil.Bytes, hexutil.Bytes,
 }
 func (n *testBeaconNotifier) RequestBlobs(hashes []common.Hash) []common.Hash { return nil }
 func (n *testBeaconNotifier) NotifyBlobs(blobs *engine.BlobsBundle)           { n.bundle = blobs }
+func (n *testBeaconNotifier) HasPQSidecar(h common.Hash) bool {
+	_, ok := n.pqSidecars[h]
+	return ok
+}
+func (n *testBeaconNotifier) GetPQSidecar(h common.Hash) (*antimev.PQSidecarEntry, bool) {
+	e, ok := n.pqSidecars[h]
+	return e, ok
+}
+func (n *testBeaconNotifier) NotifyPQSidecars(entries []*antimev.PQSidecarEntry) []common.Hash {
+	if n.pqSidecars == nil {
+		n.pqSidecars = make(map[common.Hash]*antimev.PQSidecarEntry)
+	}
+	var added []common.Hash
+	for _, e := range entries {
+		if _, exists := n.pqSidecars[e.Hash]; !exists {
+			n.pqSidecars[e.Hash] = e
+			added = append(added, e.Hash)
+		}
+	}
+	return added
+}
 
 func TestHandleCachedBlobsValidBundle(t *testing.T) {
 	t.Parallel()
@@ -251,5 +274,46 @@ func TestHandleCachedBlobsValidBundle(t *testing.T) {
 	}
 	if notifier.bundle == nil {
 		t.Fatal("beacon notifier did not receive valid blob bundle")
+	}
+}
+
+func TestHandlePendingPQSidecars(t *testing.T) {
+	t.Parallel()
+
+	goodSC := &beacon.PendingPQSidecar{Epoch: 3, Context: make([]byte, 68), Raw: []byte("valid-pq-sidecar")}
+	badSC := &beacon.PendingPQSidecar{Epoch: 3, Context: make([]byte, 68), Raw: []byte("bad-pq-sidecar")}
+	goodHash := goodSC.Hash()
+
+	notifier := &testBeaconNotifier{}
+	h := &beaconHandler{
+		beacon: notifier,
+		peers:  newPeerSet(),
+		verifyPQSidecar: func(sc *beacon.PendingPQSidecar) (*antimev.PQSidecarEntry, error) {
+			if sc.Hash() != goodHash {
+				return nil, antimev.ErrInvalidPQEnvelope
+			}
+			return &antimev.PQSidecarEntry{
+				Hash:  goodHash,
+				Epoch: sc.Epoch,
+				Raw:   sc.Raw,
+			}, nil
+		},
+	}
+
+	peer := beacon.NewPeer(beacon.BEACON4, p2p.NewPeer(enode.ID{1}, "test", nil), nil)
+	defer peer.Close()
+
+	packet := &beacon.PendingPQSidecarsPacket{
+		RequestId:                 7,
+		PendingPQSidecarsResponse: beacon.PendingPQSidecarsResponse{goodSC, badSC},
+	}
+	if err := h.handlePendingPQSidecars(peer, packet); err != nil {
+		t.Fatalf("handlePendingPQSidecars returned unexpected error: %v", err)
+	}
+	if !notifier.HasPQSidecar(goodHash) {
+		t.Fatal("expected valid PQ sidecar to be forwarded to beacon notifier")
+	}
+	if notifier.HasPQSidecar(badSC.Hash()) {
+		t.Fatal("expected invalid PQ sidecar to be rejected")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/beacon/impl/fetcher"
 	"github.com/ethereum/go-ethereum/beacon/impl/miner"
@@ -35,10 +36,10 @@ type Beacon struct {
 // New creates a mock beacon client with basic mining functionality. It supports customized
 // fork choice rules and transaction filtering for messages from P2P beacon protocol.
 func New(eth miner.Backend, downloader miner.Downloader, rpc *rpc.Client, coinbase common.Address,
-	shouldPreserve miner.ShouldPreserveFn, blobFilter miner.BlobFilterFn) *Beacon {
+	shouldPreserve miner.ShouldPreserveFn, blobFilter miner.BlobFilterFn, pqSidecarFilter miner.PQSidecarFilterFn) *Beacon {
 	b := &Beacon{
 		chain:   eth.BlockChain(),
-		miner:   miner.New(eth, downloader, rpc, coinbase, shouldPreserve, blobFilter),
+		miner:   miner.New(eth, downloader, rpc, coinbase, shouldPreserve, blobFilter, pqSidecarFilter),
 		blockCh: make(chan *types.Block),
 	}
 	return b
@@ -218,6 +219,48 @@ func (b *Beacon) NotifyBlobs(bundle *engine.BlobsBundle) {
 // This is useful for BFT consensus to listen on missing blob responses.
 func (b *Beacon) SubscribeBlobEvents(ch chan<- []common.Hash) event.Subscription {
 	return b.miner.SubscribeBlobEvents(ch)
+}
+
+// HasPQSidecar checks if the beacon client has the given PQ envelope sidecar cached.
+func (b *Beacon) HasPQSidecar(hash common.Hash) bool {
+	return b.miner.HasPQSidecar(hash)
+}
+
+// HasPQSidecars checks if the beacon client has all the given PQ envelope sidecars cached.
+func (b *Beacon) HasPQSidecars(hashes []common.Hash) bool {
+	return b.miner.HasPQSidecars(hashes)
+}
+
+// GetPQSidecar returns a verified PQ envelope sidecar from the beacon client's cache.
+func (b *Beacon) GetPQSidecar(hash common.Hash) (*antimev.PQSidecarEntry, bool) {
+	return b.miner.GetPQSidecar(hash)
+}
+
+// CanAcceptPQSidecarAccount checks the per-account unmined PQ sidecar quota.
+func (b *Beacon) CanAcceptPQSidecarAccount(sender common.Address) bool {
+	return b.miner.CanAcceptPQSidecarAccount(sender)
+}
+
+// NotifyPQSidecar stores a verified PQ envelope sidecar (e.g. from RPC upload)
+// and notifies consensus subscribers waiting for it.
+func (b *Beacon) NotifyPQSidecar(entry *antimev.PQSidecarEntry) error {
+	return b.miner.NotifyPQSidecar(entry)
+}
+
+// NotifyPQSidecars stores verified PQ envelope sidecars received from beacon P2P peers
+// and returns the hashes that were newly added.
+func (b *Beacon) NotifyPQSidecars(entries []*antimev.PQSidecarEntry) []common.Hash {
+	return b.miner.NotifyPQSidecars(entries)
+}
+
+// RemovePQSidecars evicts confirmed PQ envelope sidecars from the cache.
+func (b *Beacon) RemovePQSidecars(hashes []common.Hash) {
+	b.miner.RemovePQSidecars(hashes)
+}
+
+// SubscribePQSidecarEvents subscribes to PQ sidecar availability events from the miner.
+func (b *Beacon) SubscribePQSidecarEvents(ch chan<- []common.Hash) event.Subscription {
+	return b.miner.SubscribePQSidecarEvents(ch)
 }
 
 // Close closes the beacon client service.

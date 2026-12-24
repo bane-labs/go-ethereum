@@ -36,6 +36,12 @@ const (
 
 	// blobBufferSize is the maximum number of batch blobs can be hold before sending
 	blobBufferSize = 4
+
+	// maxKnownPQSidecars is the maximum pending PQ sidecar hashes tracked per peer.
+	maxKnownPQSidecars = 2048
+
+	// pqSidecarAnnounceBufferSize is the maximum queued PQ sidecar hash announcements per peer.
+	pqSidecarAnnounceBufferSize = 128
 )
 
 // Peer is a collection of relevant information we have about a `beacon` peer.
@@ -55,9 +61,11 @@ type Peer struct {
 	queuedBlocks    chan *blockPropagation // Queue of blocks to broadcast to the peer
 	queuedBlockAnns chan *types.Block      // Queue of blocks to announce to the peer
 
-	blobSync         bool             // Enable blob sidecar synchronization
-	knownBlobs       *knownCache      // Set of blob hashes known to be known by this peer
-	blobRootAnnounce chan common.Hash // Channel used to queue blobs block hash announcement requests
+	blobSync          bool             // Enable blob sidecar synchronization
+	knownBlobs        *knownCache      // Set of blob hashes known to be known by this peer
+	blobRootAnnounce  chan common.Hash // Channel used to queue blobs block hash announcement requests
+	knownPQSidecars   *knownCache      // Set of PQ sidecar hashes known to be held by this peer
+	pqSidecarAnnounce chan common.Hash // Channel used to queue pending PQ sidecar hash announcements
 
 	reqDispatch chan *request  // Dispatch channel to send requests and track then until fulfillment
 	reqCancel   chan *cancel   // Dispatch channel to cancel pending requests and untrack them
@@ -81,8 +89,10 @@ func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter) *Peer {
 		knownBlocks:      newKnownCache(maxKnownBlocks),
 		queuedBlocks:     make(chan *blockPropagation, maxQueuedBlocks),
 		queuedBlockAnns:  make(chan *types.Block, maxQueuedBlockAnns),
-		knownBlobs:       newKnownCache(maxKnownBlobs),
-		blobRootAnnounce: make(chan common.Hash, blobBufferSize),
+		knownBlobs:        newKnownCache(maxKnownBlobs),
+		blobRootAnnounce:  make(chan common.Hash, blobBufferSize),
+		knownPQSidecars:   newKnownCache(maxKnownPQSidecars),
+		pqSidecarAnnounce: make(chan common.Hash, pqSidecarAnnounceBufferSize),
 		reqDispatch:      make(chan *request),
 		reqCancel:        make(chan *cancel),
 		resDispatch:      make(chan *response),
@@ -344,6 +354,68 @@ func (p *Peer) RequestPendingBlobs(hashes []common.Hash) error {
 	return p2p.Send(p.rw, GetPendingBlobsMsg, &GetPendingBlobsPacket{
 		RequestId:              id,
 		GetPendingBlobsRequest: hashes,
+	})
+}
+
+// KnownPQSidecar returns whether the peer is known to already have a PQ sidecar hash.
+func (p *Peer) KnownPQSidecar(hash common.Hash) bool {
+	return p.knownPQSidecars.Contains(hash)
+}
+
+// markPQSidecar marks a PQ sidecar hash as known for the peer.
+func (p *Peer) markPQSidecar(hash common.Hash) {
+	p.knownPQSidecars.Add(hash)
+}
+
+// SendNewPQSidecarHashes announces newly cached PQ sidecar hashes to a BEACON4+ peer.
+func (p *Peer) SendNewPQSidecarHashes(hashes []common.Hash) error {
+	if p.version < BEACON4 || len(hashes) == 0 {
+		return nil
+	}
+	p.knownPQSidecars.Add(hashes...)
+	pkt := NewPQSidecarHashesPacket(hashes)
+	return p2p.Send(p.rw, NewPQSidecarHashesMsg, &pkt)
+}
+
+// AsyncSendNewPQSidecarHash queues a pending PQ sidecar hash announcement to a remote peer.
+func (p *Peer) AsyncSendNewPQSidecarHash(hash common.Hash) {
+	if p.version < BEACON4 {
+		return
+	}
+	select {
+	case p.pqSidecarAnnounce <- hash:
+	case <-p.term:
+		p.Log().Debug("Dropping PQ sidecar announcement for closed peer", "hash", hash)
+	default:
+		p.Log().Debug("Dropping PQ sidecar announcement for slow peer", "hash", hash)
+	}
+}
+
+// RequestPendingPQSidecars fetches a batch of pending PQ sidecars from a BEACON4+ peer.
+func (p *Peer) RequestPendingPQSidecars(hashes []common.Hash) error {
+	if p.version < BEACON4 || len(hashes) == 0 {
+		return nil
+	}
+	p.Log().Debug("Fetching batch of pending PQ sidecars", "count", len(hashes))
+	id := rand.Uint64()
+
+	p.tracker.Track(tracker.Request{
+		ID:       id,
+		ReqCode:  GetPendingPQSidecarsMsg,
+		RespCode: PendingPQSidecarsMsg,
+		Size:     len(hashes),
+	})
+	return p2p.Send(p.rw, GetPendingPQSidecarsMsg, &GetPendingPQSidecarsPacket{
+		RequestId:                   id,
+		GetPendingPQSidecarsRequest: hashes,
+	})
+}
+
+// ReplyPendingPQSidecars responds to a GetPendingPQSidecars request.
+func (p *Peer) ReplyPendingPQSidecars(id uint64, sidecars []*PendingPQSidecar) error {
+	return p2p.Send(p.rw, PendingPQSidecarsMsg, &PendingPQSidecarsPacket{
+		RequestId:                 id,
+		PendingPQSidecarsResponse: sidecars,
 	})
 }
 
