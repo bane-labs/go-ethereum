@@ -12,22 +12,33 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
+// EnvelopeVersion identifies the wire format version of an Anti-MEV Envelope transaction.
+type EnvelopeVersion uint8
+
+const (
+	EnvelopeVersionUnknown EnvelopeVersion = 0
+	// EnvelopeVersionV1 is the legacy BLS12-381 inline-ciphertext Envelope format (prefix 0xffffffff).
+	EnvelopeVersionV1 EnvelopeVersion = 1
+	// EnvelopeVersionV2 is the post-quantum ML-KEM-768 MPCitH-VE inline-ciphertext Envelope format
+	// (prefix 0xfffffffe) backed by an off-chain proof-only PQSidecar.
+	EnvelopeVersionV2 EnvelopeVersion = 2
+)
+
 // MinEncryptedGasLimit is the minimum required gas limit for encrypted transaction.
 // It is set to be equal to a simple transfer execution cost since it is assumed that
 // minimum valid encrypted transaction structure is a simple transfer.
 const MinEncryptedGasLimit = uint32(params.TxGas)
 
 var (
-	// EncryptedDataPrefix is the prefix of Envelope transaction's data. It's used to
+	// EncryptedDataPrefix is the V1 prefix of legacy BLS Envelope transaction's data. It's used to
 	// distinguish simple transactions that have GovernanceRewardProxy contract as a
-	// receiver from Envelope transactions carrying encrypted information inside. In
-	// future this prefix may be used for encrypted content versioning.
+	// receiver from Envelope transactions carrying encrypted information inside.
 	EncryptedDataPrefix = []byte{0xff, 0xff, 0xff, 0xff}
 
-	// EncryptedDataPrefixLen is the length of EncryptedDataPrefix.
+	// EncryptedDataPrefixLen is the length of the 4-byte Envelope version prefix.
 	EncryptedDataPrefixLen = len(EncryptedDataPrefix)
 
-	// EncryptedDataRoundLen is the amount of bytes that encoded DKG round of transaction
+	// EncryptedDataRoundLen is the amount of bytes that encoded DKG round / PQ epoch of transaction
 	// encryption takes in the Envelope's data byte slice (the size of Uint32).
 	EncryptedDataRoundLen = 4
 
@@ -39,7 +50,7 @@ var (
 	// encrypted transaction.
 	EncryptedDataHashLen = common.HashLength
 
-	// minEncryptedDataSize is the minimum size of encrypted data stored in the
+	// minEncryptedDataSize is the minimum size of V1 encrypted data stored in the
 	// Envelope transaction. It consists of the constant-length prefix,
 	// constant-length CipherText and variable-length encrypted message. The size of
 	// a simple gas transfer with 1 gwei (105 bytes) is taken as a reference point
@@ -48,10 +59,35 @@ var (
 	minEncryptedDataSize = EncryptedDataPrefixLen + EncryptedDataRoundLen + EncryptedDataGasLen + EncryptedDataHashLen + tpke.CipherTextSize + 105 + (aes.BlockSize - 105%aes.BlockSize)
 )
 
-// IsEnvelope checks whether a transaction is an Envelope transaction. The criteria
-// include receiver's address, data prefix and data length check.
+// EnvelopeDataVersion returns the Envelope version matching data, or EnvelopeVersionUnknown.
+func EnvelopeDataVersion(data []byte) EnvelopeVersion {
+	switch {
+	case IsEnvelopeV1Data(data):
+		return EnvelopeVersionV1
+	case IsEnvelopeV2Data(data):
+		return EnvelopeVersionV2
+	default:
+		return EnvelopeVersionUnknown
+	}
+}
+
+// EnvelopeVersionOf returns the Envelope version of tx, or EnvelopeVersionUnknown if tx is not an Envelope.
+func EnvelopeVersionOf(tx *types.Transaction) EnvelopeVersion {
+	if tx == nil || tx.Type() == types.BlobTxType || tx.Type() == types.SetCodeTxType || !IsEnvelopeToAddress(tx.To()) {
+		return EnvelopeVersionUnknown
+	}
+	return EnvelopeDataVersion(tx.Data())
+}
+
+// IsEnvelope checks whether a transaction is an Envelope transaction (V1 or V2).
+// The criteria include receiver's address, data prefix and data length check.
 func IsEnvelope(tx *types.Transaction) bool {
-	return (tx.Type() != types.BlobTxType && tx.Type() != types.SetCodeTxType) && IsEnvelopeToAddress(tx.To()) && IsEnvelopeData(tx.Data())
+	return EnvelopeVersionOf(tx) != EnvelopeVersionUnknown
+}
+
+// IsEnvelopeV1 checks whether a transaction is a legacy V1 BLS Envelope transaction.
+func IsEnvelopeV1(tx *types.Transaction) bool {
+	return EnvelopeVersionOf(tx) == EnvelopeVersionV1
 }
 
 // IsEnvelopeToAddress checks whether an address pointer has the expected value for
@@ -63,24 +99,25 @@ func IsEnvelopeToAddress(addr *common.Address) bool {
 	return true
 }
 
-// IsEnvelopeData checks whether the input data bytes has the expected prefix for
-// Envelope specification.
+// IsEnvelopeV1Data checks whether the input data bytes match the V1 BLS Envelope format.
+func IsEnvelopeV1Data(data []byte) bool {
+	return len(data) >= minEncryptedDataSize && bytes.HasPrefix(data, EncryptedDataPrefix)
+}
+
+// IsEnvelopeData checks whether the input data bytes match a supported Envelope format (V1 or V2).
 func IsEnvelopeData(data []byte) bool {
-	if len(data) < minEncryptedDataSize || !bytes.HasPrefix(data, EncryptedDataPrefix) {
-		return false
-	}
-	return true
+	return EnvelopeDataVersion(data) != EnvelopeVersionUnknown
 }
 
 // GetEncryptedHash returns the hash of inner encrypted transaction specified in an
-// unencrypted part of Envelope data. Passing non-Envelope as an argument is a no-op.
+// unencrypted part of Envelope data (shared layout across V1 and V2).
 func GetEncryptedHash(envelope *types.Transaction) common.Hash {
 	hashOffset := EncryptedDataPrefixLen + EncryptedDataRoundLen + EncryptedDataGasLen
 	return common.Hash(envelope.Data()[hashOffset : hashOffset+EncryptedDataHashLen])
 }
 
 // GetEncryptedGas returns the gas limit of inner encrypted transaction specified in an
-// unencrypted part of Envelope data. Passing non-Envelope as an argument is a no-op.
+// unencrypted part of Envelope data (shared layout across V1 and V2).
 func GetEncryptedGas(envelopeData []byte) uint32 {
 	gasOffset := EncryptedDataPrefixLen + EncryptedDataRoundLen
 	return binary.BigEndian.Uint32(envelopeData[gasOffset : gasOffset+EncryptedDataGasLen])
