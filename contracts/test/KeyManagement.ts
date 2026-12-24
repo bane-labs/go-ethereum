@@ -672,6 +672,86 @@ describe("KeyManagement", function () {
                 expect(await kmV2.aggregatedCommitments(1)).to.eq(legacyBLSCommitment);
                 expect(await kmV2.messagePubkeys(signers[0].address)).to.eq(PUBKEY);
             });
+
+            it("Should unblock PQ migration when an offline standby validator is replaced 1-to-1 via CommitteeMultiSig", async function () {
+                const kmV2 = await deployLinkedContractAtProxy("KeyManagementV2");
+
+                // Configure standByValidators to match currentConsensus (signers[0..6]) with no voting candidates.
+                const standbyBase = BigInt("0x31ecc21a745e3968a04e9570e4425bc18fa8019c68028196b546d1669c200c68");
+                for (let i = 0; i < SYS_SETTINGS.CONSENSUS_SIZE; i++) {
+                    await ethers.provider.send("hardhat_setStorageAt", [
+                        SYS_SETTINGS.GOV_PROXY,
+                        ethers.toBeHex(standbyBase + BigInt(i), 32),
+                        ethers.toBeHex(signers[i].address, 32),
+                    ]);
+                }
+
+                // Only signers[0..5] are online and register PQ keys; signers[6] is permanently offline.
+                for (let i = 0; i < 6; i++) {
+                    await kmV2.connect(signers[i]).registerPQKemKey(signers[i].address, makePQPubKey(180 + i));
+                }
+
+                const runEpochBoundaryBlock = async (target: bigint) => {
+                    // Match Geth state_processor.go: run onPersistV3 and onPersistV2 in the exact targetHeight block.
+                    await networkHelpers.mineUpTo(Number(target) - 1);
+                    await ethers.provider.send("evm_setAutomine", [false]);
+                    try {
+                        const tx1 = await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                        const tx2 = await MockSysCall.call_onPersistV2(Governance);
+                        await ethers.provider.send("evm_mine", []);
+                        await tx1.wait();
+                        await tx2.wait();
+                    } finally {
+                        await ethers.provider.send("evm_setAutomine", [true]);
+                    }
+                };
+
+                // Epoch 1: pendingConsensus falls back to standByValidators (including offline signers[6]) -> PQ cannot pack.
+                const t1 = await Governance.nextEpochStartHeight();
+                await networkHelpers.mineUpTo(Number(t1) - 2 * SYS_SETTINGS.SHARE_PERIOD);
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                await MockSysCall.call_onPersistV2(Governance);
+
+                await runEpochBoundaryBlock(t1);
+                expect(await kmV2.roundNumber()).to.eq(0);
+
+                // CommitteeMultiSig (4 of 6 online miners) replaces offline signers[6] with signers[7].
+                const multiSig = await ethers.getContractAt("CommitteeMultiSig", SYS_SETTINGS.COMMITTEE_MULTISIG_PROXY, signers[0]);
+                const replaceData = Governance.interface.encodeFunctionData("replaceStandByValidator", [
+                    signers[6].address,
+                    signers[7].address,
+                ]);
+                for (let i = 0; i < 4; i++) {
+                    await multiSig.connect(signers[i]).execute(SYS_SETTINGS.GOV_PROXY, replaceData);
+                }
+                expect(await Governance.standByValidators(6)).to.eq(signers[7].address);
+
+                // Replacement validator signers[7] registers its PQ key.
+                await kmV2.connect(signers[7]).registerPQKemKey(signers[7].address, makePQPubKey(187));
+
+                // Epoch 2: pendingConsensus picks up updated standByValidators -> PQ activates cleanly.
+                const t2 = await Governance.nextEpochStartHeight();
+                await networkHelpers.mineUpTo(Number(t2) - 2 * SYS_SETTINGS.SHARE_PERIOD);
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                await MockSysCall.call_onPersistV2(Governance);
+
+                await runEpochBoundaryBlock(t2);
+
+                expect(await kmV2.roundNumber()).to.eq(1);
+                expect(ethers.getBytes(await kmV2.getPQCommitteeBundle(1)).length).to.eq(
+                    SYS_SETTINGS.CONSENSUS_SIZE * PQ_KEM_PK_SIZE
+                );
+                const cur: string[] = await Governance.getCurrentConsensus();
+                expect(cur).to.deep.eq([
+                    signers[0].address,
+                    signers[1].address,
+                    signers[2].address,
+                    signers[3].address,
+                    signers[4].address,
+                    signers[5].address,
+                    signers[7].address,
+                ]);
+            });
         });
     });
 });

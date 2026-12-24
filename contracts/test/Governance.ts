@@ -695,4 +695,87 @@ describe("Governance", function () {
             ).to.eq(499999999999998000n);
         });
     });
+
+    describe("replaceStandByValidator", function () {
+        async function executeViaMultiSig(oldValidator: string, newValidator: string) {
+            const multiSig = await ethers.getContractAt("CommitteeMultiSig", SYS_SETTINGS.COMMITTEE_MULTISIG_PROXY, signers[0]);
+            const data = Governance.interface.encodeFunctionData("replaceStandByValidator", [oldValidator, newValidator]);
+            for (let i = 0; i < 3; i++) {
+                await multiSig.connect(signers[i]).execute(SYS_SETTINGS.GOV_PROXY, data);
+            }
+            return multiSig.connect(signers[3]).execute(SYS_SETTINGS.GOV_PROXY, data);
+        }
+
+        it("Should revert if called directly by non-CommitteeMultiSig", async function () {
+            const oldVal = SYS_SETTINGS.STANDBY_VALIDATORS[0];
+            await expect(
+                Governance.connect(signers[0]).replaceStandByValidator(oldVal, signers[10].address)
+            ).to.be.revertedWithCustomError(Governance, ERRORS.SIDE_CALL_OT_ALLOWED);
+        });
+
+        it("Should replace exactly one standby validator via CommitteeMultiSig and emit event", async function () {
+            const oldVal = SYS_SETTINGS.STANDBY_VALIDATORS[2];
+            const newVal = signers[10].address;
+            const before = await Governance.getStandByValidators();
+
+            await expect(executeViaMultiSig(oldVal, newVal))
+                .to.emit(Governance, "ReplaceStandByValidator")
+                .withArgs(ethers.getAddress(oldVal), newVal);
+
+            const after = await Governance.getStandByValidators();
+            expect(after.length).to.eq(before.length);
+            for (let i = 0; i < before.length; i++) {
+                if (i === 2) {
+                    expect(after[i]).to.eq(newVal);
+                } else {
+                    expect(after[i]).to.eq(before[i]);
+                }
+            }
+        });
+
+        it("Should not replace before multisig threshold is reached", async function () {
+            const multiSig = await ethers.getContractAt("CommitteeMultiSig", SYS_SETTINGS.COMMITTEE_MULTISIG_PROXY, signers[0]);
+            const oldVal = SYS_SETTINGS.STANDBY_VALIDATORS[0];
+            const newVal = signers[10].address;
+            const data = Governance.interface.encodeFunctionData("replaceStandByValidator", [oldVal, newVal]);
+
+            for (let i = 0; i < 3; i++) {
+                await multiSig.connect(signers[i]).execute(SYS_SETTINGS.GOV_PROXY, data);
+            }
+            expect((await Governance.standByValidators(0)).toLowerCase()).to.eq(oldVal);
+        });
+
+        it("Should revert when newValidator is zero, contract, same as old, or blacklisted", async function () {
+            const oldVal = SYS_SETTINGS.STANDBY_VALIDATORS[0];
+
+            await expect(executeViaMultiSig(oldVal, ethers.ZeroAddress))
+                .to.be.revertedWithCustomError(Governance, ERRORS.INVALID_STANDBY_VALIDATOR);
+
+            const mockContract = await ethers.deployContract("MockContract");
+            await expect(executeViaMultiSig(oldVal, mockContract.target))
+                .to.be.revertedWithCustomError(Governance, ERRORS.INVALID_STANDBY_VALIDATOR);
+
+            await expect(executeViaMultiSig(oldVal, oldVal))
+                .to.be.revertedWithCustomError(Governance, ERRORS.INVALID_STANDBY_VALIDATOR);
+
+            // Blacklist signers[11] via Policy governance vote.
+            for (let i = 0; i < 4; i++) {
+                await Policy.connect(signers[i]).addBlackList(signers[11].address);
+            }
+            await expect(executeViaMultiSig(oldVal, signers[11].address))
+                .to.be.revertedWithCustomError(Governance, ERRORS.INVALID_STANDBY_VALIDATOR);
+        });
+
+        it("Should revert when newValidator already exists in standByValidators", async function () {
+            await expect(
+                executeViaMultiSig(SYS_SETTINGS.STANDBY_VALIDATORS[0], SYS_SETTINGS.STANDBY_VALIDATORS[1])
+            ).to.be.revertedWithCustomError(Governance, ERRORS.STANDBY_VALIDATOR_EXISTS);
+        });
+
+        it("Should revert when oldValidator is not in standByValidators", async function () {
+            await expect(
+                executeViaMultiSig(signers[12].address, signers[10].address)
+            ).to.be.revertedWithCustomError(Governance, ERRORS.STANDBY_VALIDATOR_NOT_FOUND);
+        });
+    });
 });

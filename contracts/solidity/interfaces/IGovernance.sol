@@ -9,6 +9,10 @@ interface IGovernance {
     event VoterClaim(address indexed voter, uint reward);
     event CandidateWithdraw(address candidate, uint amount);
     event Persist(address[] validators);
+    event ReplaceStandByValidator(
+        address indexed oldValidator,
+        address indexed newValidator
+    );
 
     // register to be a candidate with gas
     function registerCandidate(
@@ -49,6 +53,14 @@ interface IGovernance {
     // compute and update cached consensus group, with dkg
     function onPersistV2() external;
 
+    // get standby validators
+    function getStandByValidators() external view returns (address[] memory);
+
+    // replace one standby validator 1-to-1 via CommitteeMultiSig
+    function replaceStandByValidator(
+        address oldValidator,
+        address newValidator
+    ) external;
     // activate a candidate in election
     function activateCandidate(address candidate) external;
 
