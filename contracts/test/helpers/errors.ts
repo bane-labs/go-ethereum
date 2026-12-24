@@ -17,6 +17,8 @@ export const ERRORS = {
     INSUFFICIENT_VALUE: 'InsufficientValue()',
     INVALID_SHARE_RATE: 'InvalidShareRate()',
     INVALID_MESSAGE_KEY: 'InvalidMessageKey()',
+    INVALID_PQ_KEM_KEY: 'InvalidPQKemKey()',
+    PQ_KEM_KEY_ALREADY_REGISTERED: 'PQKemKeyAlreadyRegistered()',
     REGISTER_DISABLED: 'RegisterDisabled()',
     SAME_CANDIDATE: 'SameCandidate()',
     CANDIDATE_EXISTS: 'CandidateExists()',

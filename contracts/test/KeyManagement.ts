@@ -301,4 +301,377 @@ describe("KeyManagement", function () {
             });
         });
     });
+
+    describe("V2", function () {
+        const PQ_KEM_PK_SIZE = 1184;
+
+        const makePQPubKey = (seedByte: number): string => {
+            const bytes = new Uint8Array(PQ_KEM_PK_SIZE);
+            // Encode 768 valid FIPS 203 12-bit coefficients (< 3329) into the first 1152 bytes.
+            for (let g = 0; g < 384; g++) {
+                const c0 = (seedByte * 37 + g * 13) % 3329;
+                const c1 = (seedByte * 53 + g * 29 + 1) % 3329;
+                bytes[g * 3] = c0 & 0xff;
+                bytes[g * 3 + 1] = ((c0 >> 8) & 0x0f) | ((c1 & 0x0f) << 4);
+                bytes[g * 3 + 2] = (c1 >> 4) & 0xff;
+            }
+            // Last 32 bytes are the rho seed (arbitrary bytes allowed).
+            for (let i = 1152; i < PQ_KEM_PK_SIZE; i++) {
+                bytes[i] = (seedByte + i) & 0xff;
+            }
+            return ethers.hexlify(bytes);
+        };
+
+        const deployLinkedContractAtProxy = async (contractName: string) => {
+            const verifier1 = await ethers.deployContract("OneMessageVerifier");
+            const verifier2 = await ethers.deployContract("TwoMessageVerifier");
+            const verifier3 = await ethers.deployContract("SevenMessageVerifier");
+            const deployed = await ethers.deployContract(contractName, {
+                libraries: {
+                    OneMessageVerifier: verifier1.target,
+                    TwoMessageVerifier: verifier2.target,
+                    SevenMessageVerifier: verifier3.target,
+                },
+            });
+            const code = await ethers.provider.send("eth_getCode", [deployed.target]);
+            await ethers.provider.send("hardhat_setCode", [SYS_SETTINGS.KEYMANAGEMENT_PROXY, code]);
+            return ethers.getContractAt(contractName, SYS_SETTINGS.KEYMANAGEMENT_PROXY, signers[0]);
+        };
+
+        const electPendingConsensus = async () => {
+            for (let i = 0; i < SYS_SETTINGS.CONSENSUS_SIZE; i++) {
+                await Governance.connect(signers[i]).registerCandidate(500, PUBKEY, { value: SYS_SETTINGS.REGISTER_FEE });
+                await Governance.connect(signers[i]).vote(signers[i], { value: SYS_SETTINGS.VOTE_TARGET_AMOUNT });
+            }
+        };
+
+        beforeEach(async function () {
+            KeyManagement = await deployLinkedContractAtProxy("KeyManagementV2");
+        });
+
+        describe("constants", function () {
+            it("Should return expected ZK_VERSION and PQ_KEM_PK_SIZE", async function () {
+                expect(await KeyManagement.ZK_VERSION()).to.eq(1);
+                expect(await KeyManagement.PQ_KEM_PK_SIZE()).to.eq(PQ_KEM_PK_SIZE);
+            });
+        });
+
+        describe("registerPQKemKey", function () {
+            it("Should revert if caller is neither candidate nor GOV", async function () {
+                const pk = makePQPubKey(1);
+                await expect(
+                    KeyManagement.connect(signers[1]).registerPQKemKey(signers[0].address, pk)
+                ).to.be.revertedWithCustomError(KeyManagement, ERRORS.SIDE_CALL_OT_ALLOWED);
+            });
+
+            it("Should revert if PQ KEM public key length is not 1184 bytes", async function () {
+                await expect(
+                    KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, PUBKEY)
+                ).to.be.revertedWithCustomError(KeyManagement, ERRORS.INVALID_PQ_KEM_KEY);
+
+                const shortKey = ethers.hexlify(new Uint8Array(PQ_KEM_PK_SIZE - 1));
+                await expect(
+                    KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, shortKey)
+                ).to.be.revertedWithCustomError(KeyManagement, ERRORS.INVALID_PQ_KEM_KEY);
+
+                const longKey = ethers.hexlify(new Uint8Array(PQ_KEM_PK_SIZE + 1));
+                await expect(
+                    KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, longKey)
+                ).to.be.revertedWithCustomError(KeyManagement, ERRORS.INVALID_PQ_KEM_KEY);
+            });
+
+            it("Should revert if any 12-bit ML-KEM-768 coefficient is >= 3329 (FIPS 203)", async function () {
+                // All 0xff (coefficients = 4095 >= 3329) must revert.
+                const allFF = ethers.hexlify(new Uint8Array(PQ_KEM_PK_SIZE).fill(0xff));
+                await expect(
+                    KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, allFF)
+                ).to.be.revertedWithCustomError(KeyManagement, ERRORS.INVALID_PQ_KEM_KEY);
+
+                // Boundary: c0 == 3328 (0xD00) and c1 == 3328 (0xD00) in last polynomial group pass.
+                const maxValid = new Uint8Array(PQ_KEM_PK_SIZE);
+                maxValid[1149] = 0x00;
+                maxValid[1150] = 0x0d; // c0 = 0xD00 = 3328, c1 low nibble = 0x0
+                maxValid[1151] = 0xd0; // c1 = 0xD00 = 3328
+                maxValid.fill(0xff, 1152); // rho seed may contain 0xff
+                await expect(
+                    KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, ethers.hexlify(maxValid))
+                ).not.to.be.revert(ethers);
+
+                // Boundary: c0 == 3329 (0xD01) must revert.
+                const badC0 = new Uint8Array(PQ_KEM_PK_SIZE);
+                badC0[1149] = 0x01;
+                badC0[1150] = 0x0d;
+                await expect(
+                    KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, ethers.hexlify(badC0))
+                ).to.be.revertedWithCustomError(KeyManagement, ERRORS.INVALID_PQ_KEM_KEY);
+
+                // Boundary: c1 == 3329 (0xD01) must revert.
+                const badC1 = new Uint8Array(PQ_KEM_PK_SIZE);
+                badC1[1150] = 0x10;
+                badC1[1151] = 0xd0;
+                await expect(
+                    KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, ethers.hexlify(badC1))
+                ).to.be.revertedWithCustomError(KeyManagement, ERRORS.INVALID_PQ_KEM_KEY);
+            });
+
+            it("Should register and update a valid 1184-byte ML-KEM-768 public key", async function () {
+                const pk1 = makePQPubKey(10);
+                await expect(
+                    KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, pk1)
+                )
+                    .to.emit(KeyManagement, "PQKemKeyRegistered")
+                    .withArgs(signers[0].address, pk1);
+                expect(await KeyManagement.pqKemPubkeys(signers[0].address)).to.eq(pk1);
+
+                const pk2 = makePQPubKey(99);
+                await expect(
+                    KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, pk2)
+                )
+                    .to.emit(KeyManagement, "PQKemKeyRegistered")
+                    .withArgs(signers[0].address, pk2);
+                expect(await KeyManagement.pqKemPubkeys(signers[0].address)).to.eq(pk2);
+            });
+
+            it("Should reject registering a PQ KEM public key already owned by another address", async function () {
+                const pk1 = makePQPubKey(33);
+                const pk2 = makePQPubKey(34);
+                await KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, pk1);
+                expect(await KeyManagement.pqKemOwners(ethers.keccak256(pk1))).to.eq(signers[0].address);
+
+                // Another validator cannot claim signers[0]'s key.
+                await expect(
+                    KeyManagement.connect(signers[1]).registerPQKemKey(signers[1].address, pk1)
+                ).to.be.revertedWithCustomError(KeyManagement, ERRORS.PQ_KEM_KEY_ALREADY_REGISTERED);
+
+                // Even after signers[0] rotates to pk2, pk1 remains permanently bound to signers[0].
+                await KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, pk2);
+                await expect(
+                    KeyManagement.connect(signers[1]).registerPQKemKey(signers[1].address, pk1)
+                ).to.be.revertedWithCustomError(KeyManagement, ERRORS.PQ_KEM_KEY_ALREADY_REGISTERED);
+
+                // Original owner can still re-register its own previously owned key.
+                await expect(
+                    KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, pk1)
+                ).not.to.be.revert(ethers);
+                expect(await KeyManagement.pqKemPubkeys(signers[0].address)).to.eq(pk1);
+            });
+        });
+
+        describe("onPersistV3", function () {
+            it("Should revert if caller is not SYS_CALL", async function () {
+                await expect(
+                    KeyManagement.connect(signers[0]).onPersistV3()
+                ).to.be.revertedWithCustomError(KeyManagement, ERRORS.SIDE_CALL_OT_ALLOWED);
+            });
+
+            it("Should not pack keys before epoch boundary", async function () {
+                await electPendingConsensus();
+                for (let i = 0; i < SYS_SETTINGS.CONSENSUS_SIZE; i++) {
+                    await KeyManagement.connect(signers[i]).registerPQKemKey(signers[i].address, makePQPubKey(i + 1));
+                }
+
+                // Before epoch boundary (including inside share window): nothing packed yet.
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                expect(await KeyManagement.aggregatedCommitments(1)).to.eq("0x");
+                expect(await KeyManagement.roundNumber()).to.eq(0);
+
+                const targetHeight = await Governance.nextEpochStartHeight();
+                await networkHelpers.mineUpTo(Number(targetHeight) - 2 * SYS_SETTINGS.SHARE_PERIOD);
+                await MockSysCall.call_onPersistV2(Governance);
+
+                await networkHelpers.mineUpTo(Number(targetHeight) - SYS_SETTINGS.SHARE_PERIOD);
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                expect(await KeyManagement.aggregatedCommitments(1)).to.eq("0x");
+                expect(await KeyManagement.roundNumber()).to.eq(0);
+            });
+
+            it("Should drop and keep latest round at epoch boundary if a pending CN has not registered", async function () {
+                await electPendingConsensus();
+                // Only 6 of 7 register PQ keys.
+                for (let i = 0; i < SYS_SETTINGS.CONSENSUS_SIZE - 1; i++) {
+                    await KeyManagement.connect(signers[i]).registerPQKemKey(signers[i].address, makePQPubKey(i + 1));
+                }
+
+                const targetHeight = await Governance.nextEpochStartHeight();
+                await networkHelpers.mineUpTo(Number(targetHeight) - 2 * SYS_SETTINGS.SHARE_PERIOD);
+                await MockSysCall.call_onPersistV2(Governance);
+
+                await networkHelpers.mineUpTo(Number(targetHeight));
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                expect(await KeyManagement.aggregatedCommitments(1)).to.eq("0x");
+                expect(await KeyManagement.roundNumber()).to.eq(0);
+                expect(await KeyManagement.roundNumberOfEpochs(targetHeight)).to.eq(0);
+            });
+
+            it("Should pack latest 7 ML-KEM-768 pubkeys in pending consensus order and advance round at epoch change", async function () {
+                await electPendingConsensus();
+                const pubkeysByAddr = new Map<string, string>();
+                for (let i = 0; i < SYS_SETTINGS.CONSENSUS_SIZE; i++) {
+                    const pk = makePQPubKey(20 + i);
+                    await KeyManagement.connect(signers[i]).registerPQKemKey(signers[i].address, pk);
+                    pubkeysByAddr.set(signers[i].address.toLowerCase(), pk);
+                }
+
+                const targetHeight = await Governance.nextEpochStartHeight();
+                // Lock election and populate pendingConsensus via Governance.onPersistV2.
+                await networkHelpers.mineUpTo(Number(targetHeight) - 2 * SYS_SETTINGS.SHARE_PERIOD);
+                await MockSysCall.call_onPersistV2(Governance);
+
+                // Even if a validator updates its PQ key right before the epoch boundary,
+                // onPersistV3 packs the latest key at targetHeight.
+                const updatedPK0 = makePQPubKey(188);
+                await KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, updatedPK0);
+                pubkeysByAddr.set(signers[0].address.toLowerCase(), updatedPK0);
+
+                const pending: string[] = await Governance.getPendingConsensus();
+                expect(pending.length).to.eq(SYS_SETTINGS.CONSENSUS_SIZE);
+                const expectedPacked = ethers.concat(
+                    pending.map((addr) => pubkeysByAddr.get(addr.toLowerCase())!)
+                );
+                const expectedHashes = ethers.concat(
+                    pending.map((addr) => ethers.keccak256(pubkeysByAddr.get(addr.toLowerCase())!))
+                );
+                expect(ethers.getBytes(expectedPacked).length).to.eq(SYS_SETTINGS.CONSENSUS_SIZE * PQ_KEM_PK_SIZE);
+                expect(ethers.getBytes(expectedHashes).length).to.eq(SYS_SETTINGS.CONSENSUS_SIZE * 32);
+
+                // At epoch transition: packs 224B hash list into aggregatedCommitments[1],
+                // exposes the full 8,288B bundle via getPQCommitteeBundle(1), and advances roundNumber to 1.
+                await networkHelpers.mineUpTo(Number(targetHeight));
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                await MockSysCall.call_onPersistV2(Governance);
+                expect(await KeyManagement.roundNumber()).to.eq(1);
+                expect(await KeyManagement.roundNumberOfEpochs(targetHeight)).to.eq(1);
+                expect(await KeyManagement.isRoundNumberIncreased(targetHeight, 0)).to.eq(true);
+                expect(await KeyManagement.aggregatedCommitments(1)).to.eq(expectedHashes);
+                expect(await KeyManagement.getPQCommitteeBundle(1)).to.eq(expectedPacked);
+
+                // Rotating a node's key afterwards must NOT alter historical round 1's committee bundle.
+                const rotatedPK = makePQPubKey(199);
+                await KeyManagement.connect(signers[0]).registerPQKemKey(signers[0].address, rotatedPK);
+                expect(await KeyManagement.pqKemPubkeys(signers[0].address)).to.eq(rotatedPK);
+                expect(await KeyManagement.getPQCommitteeBundle(1)).to.eq(expectedPacked);
+            });
+
+            it("Should pack and advance in one call when NeoXPQAMEV activates directly on an epoch boundary", async function () {
+                await electPendingConsensus();
+                const pubkeysByAddr = new Map<string, string>();
+                for (let i = 0; i < SYS_SETTINGS.CONSENSUS_SIZE; i++) {
+                    const pk = makePQPubKey(50 + i);
+                    await KeyManagement.connect(signers[i]).registerPQKemKey(signers[i].address, pk);
+                    pubkeysByAddr.set(signers[i].address.toLowerCase(), pk);
+                }
+
+                const targetHeight = await Governance.nextEpochStartHeight();
+                await networkHelpers.mineUpTo(Number(targetHeight) - 2 * SYS_SETTINGS.SHARE_PERIOD);
+                await MockSysCall.call_onPersistV2(Governance);
+
+                const pending: string[] = await Governance.getPendingConsensus();
+                const expectedPacked = ethers.concat(
+                    pending.map((addr) => pubkeysByAddr.get(addr.toLowerCase())!)
+                );
+                const expectedHashes = ethers.concat(
+                    pending.map((addr) => ethers.keccak256(pubkeysByAddr.get(addr.toLowerCase())!))
+                );
+
+                // Jump straight to targetHeight without calling onPersistV3 during share window.
+                await networkHelpers.mineUpTo(Number(targetHeight));
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                expect(await KeyManagement.roundNumber()).to.eq(1);
+                expect(await KeyManagement.aggregatedCommitments(1)).to.eq(expectedHashes);
+                expect(await KeyManagement.getPQCommitteeBundle(1)).to.eq(expectedPacked);
+            });
+        });
+
+        describe("V1 to V2 upgrade compatibility", function () {
+            it("Should preserve all KeyManagementV1 storage slots after in-place upgrade to KeyManagementV2", async function () {
+                // 1. Deploy KeyManagementV1 at proxy address and populate V1 state.
+                const kmV1 = await deployLinkedContractAtProxy("KeyManagementV1");
+                await kmV1.connect(signers[0]).registerMessageKey(signers[0].address, PUBKEY);
+                await electPendingConsensus();
+
+                // Simulate completed V1 round 1 (roundNumber=1, roundNumberOfEpochs[100]=1, aggregatedCommitments[1]=96B BLS key).
+                // Storage slots in KeyManagementV1:
+                //   slot 0: roundNumber
+                //   slot 1: roundNumberOfEpochs
+                //   slot 9: aggregatedCommitments
+                const legacyBLSCommitment = ethers.hexlify(new Uint8Array(96).fill(0xab));
+                await ethers.provider.send("hardhat_setStorageAt", [
+                    SYS_SETTINGS.KEYMANAGEMENT_PROXY,
+                    ethers.toBeHex(0, 32),
+                    ethers.toBeHex(1, 32),
+                ]);
+                const epochSlot = ethers.solidityPackedKeccak256(["uint256", "uint256"], [100n, 1n]);
+                await ethers.provider.send("hardhat_setStorageAt", [
+                    SYS_SETTINGS.KEYMANAGEMENT_PROXY,
+                    epochSlot,
+                    ethers.toBeHex(1, 32),
+                ]);
+                // Write 96-byte dynamic bytes in mapping slot 9 (key=1): length*2+1 = 193 at base slot, 3 data words at keccak256(baseSlot).
+                const aggBaseSlot = ethers.solidityPackedKeccak256(["uint256", "uint256"], [1n, 9n]);
+                await ethers.provider.send("hardhat_setStorageAt", [
+                    SYS_SETTINGS.KEYMANAGEMENT_PROXY,
+                    aggBaseSlot,
+                    ethers.toBeHex(96 * 2 + 1, 32),
+                ]);
+                const aggDataStart = BigInt(ethers.keccak256(aggBaseSlot));
+                const word = "0x" + "ab".repeat(32);
+                for (let w = 0; w < 3; w++) {
+                    await ethers.provider.send("hardhat_setStorageAt", [
+                        SYS_SETTINGS.KEYMANAGEMENT_PROXY,
+                        ethers.toBeHex(aggDataStart + BigInt(w), 32),
+                        word,
+                    ]);
+                }
+
+                // Confirm V1 reads expected pre-upgrade values.
+                expect(await kmV1.roundNumber()).to.eq(1);
+                expect(await kmV1.roundNumberOfEpochs(100)).to.eq(1);
+                expect(await kmV1.messagePubkeys(signers[0].address)).to.eq(PUBKEY);
+                expect(await kmV1.aggregatedCommitments(1)).to.eq(legacyBLSCommitment);
+
+                // 2. Upgrade implementation in-place to KeyManagementV2.
+                const kmV2 = await deployLinkedContractAtProxy("KeyManagementV2");
+
+                // 3. Verify all V1 state reads back verbatim through V2.
+                expect(await kmV2.roundNumber()).to.eq(1);
+                expect(await kmV2.roundNumberOfEpochs(100)).to.eq(1);
+                expect(await kmV2.messagePubkeys(signers[0].address)).to.eq(PUBKEY);
+                expect(await kmV2.aggregatedCommitments(1)).to.eq(legacyBLSCommitment);
+
+                // 4. Register 7 PQ KEM keys and advance into PQ round 2 without disturbing V1 round 1 history.
+                const pubkeysByAddr = new Map<string, string>();
+                for (let i = 0; i < SYS_SETTINGS.CONSENSUS_SIZE; i++) {
+                    const pk = makePQPubKey(70 + i);
+                    await kmV2.connect(signers[i]).registerPQKemKey(signers[i].address, pk);
+                    pubkeysByAddr.set(signers[i].address.toLowerCase(), pk);
+                }
+
+                const targetHeight = await Governance.nextEpochStartHeight();
+                await networkHelpers.mineUpTo(Number(targetHeight) - 2 * SYS_SETTINGS.SHARE_PERIOD);
+                await MockSysCall.call_onPersistV2(Governance);
+
+                const pending: string[] = await Governance.getPendingConsensus();
+                const expectedPacked = ethers.concat(
+                    pending.map((addr) => pubkeysByAddr.get(addr.toLowerCase())!)
+                );
+                const expectedHashes = ethers.concat(
+                    pending.map((addr) => ethers.keccak256(pubkeysByAddr.get(addr.toLowerCase())!))
+                );
+
+                await networkHelpers.mineUpTo(Number(targetHeight));
+                await MockSysCall.call_km_onPersistV3(SYS_SETTINGS.KEYMANAGEMENT_PROXY);
+                await MockSysCall.call_onPersistV2(Governance);
+
+                expect(await kmV2.roundNumber()).to.eq(2);
+                expect(await kmV2.roundNumberOfEpochs(targetHeight)).to.eq(2);
+                expect(await kmV2.aggregatedCommitments(2)).to.eq(expectedHashes);
+                expect(await kmV2.getPQCommitteeBundle(2)).to.eq(expectedPacked);
+                // Legacy 96B BLS round 1 returns empty from getPQCommitteeBundle and stays intact.
+                expect(await kmV2.getPQCommitteeBundle(1)).to.eq("0x");
+                expect(await kmV2.roundNumberOfEpochs(100)).to.eq(1);
+                expect(await kmV2.aggregatedCommitments(1)).to.eq(legacyBLSCommitment);
+                expect(await kmV2.messagePubkeys(signers[0].address)).to.eq(PUBKEY);
+            });
+        });
+    });
 });
