@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -51,22 +52,26 @@ func ComputePQSidecarHash(rawSidecar []byte) common.Hash {
 
 // PQUploadAuthDigest computes the 32-byte digest signed by the sender to authorize
 // an eth_uploadPQEnvelope RPC call before the node runs MPCitH-VE verification:
-// keccak256("neox-pq-upload-v1" || epoch(4B) || envelopeHash(32B)).
-func PQUploadAuthDigest(epoch uint32, envelopeHash common.Hash) common.Hash {
+// keccak256("neox-pq-upload-v1" || chainID(32B) || epoch(4B) || envelopeHash(32B)).
+func PQUploadAuthDigest(chainID *big.Int, epoch uint32, envelopeHash common.Hash) common.Hash {
+	var cid [32]byte
+	if chainID != nil && chainID.Sign() >= 0 && chainID.BitLen() <= 256 {
+		chainID.FillBytes(cid[:])
+	}
 	var ep [4]byte
 	binary.BigEndian.PutUint32(ep[:], epoch)
-	return crypto.Keccak256Hash([]byte("neox-pq-upload-v1"), ep[:], envelopeHash.Bytes())
+	return crypto.Keccak256Hash([]byte("neox-pq-upload-v1"), cid[:], ep[:], envelopeHash.Bytes())
 }
 
 // SignPQUploadAuth signs the upload authorization digest with privKey.
-func SignPQUploadAuth(privKey *ecdsa.PrivateKey, epoch uint32, envelopeHash common.Hash) ([]byte, error) {
-	digest := PQUploadAuthDigest(epoch, envelopeHash)
+func SignPQUploadAuth(privKey *ecdsa.PrivateKey, chainID *big.Int, epoch uint32, envelopeHash common.Hash) ([]byte, error) {
+	digest := PQUploadAuthDigest(chainID, epoch, envelopeHash)
 	return crypto.Sign(digest.Bytes(), privKey)
 }
 
-// VerifyPQUploadAuthSig verifies that authSig is a valid 65-byte secp256k1 signature
-// by expectedSender over PQUploadAuthDigest(epoch, envelopeHash).
-func VerifyPQUploadAuthSig(expectedSender common.Address, epoch uint32, envelopeHash common.Hash, authSig []byte) error {
+// VerifyPQUploadAuthSig verifies that authSig is a valid canonical (low-s) 65-byte
+// secp256k1 signature by expectedSender over PQUploadAuthDigest(chainID, epoch, envelopeHash).
+func VerifyPQUploadAuthSig(expectedSender common.Address, chainID *big.Int, epoch uint32, envelopeHash common.Hash, authSig []byte) error {
 	if len(authSig) != crypto.SignatureLength {
 		return fmt.Errorf("%w: length %d", ErrInvalidPQUploadAuth, len(authSig))
 	}
@@ -78,7 +83,12 @@ func VerifyPQUploadAuthSig(expectedSender common.Address, epoch uint32, envelope
 	if sig[64] > 1 {
 		return fmt.Errorf("%w: invalid recovery id %d", ErrInvalidPQUploadAuth, authSig[64])
 	}
-	digest := PQUploadAuthDigest(epoch, envelopeHash)
+	r := new(big.Int).SetBytes(sig[:32])
+	s := new(big.Int).SetBytes(sig[32:64])
+	if !crypto.ValidateSignatureValues(sig[64], r, s, true) {
+		return fmt.Errorf("%w: invalid or malleable signature values", ErrInvalidPQUploadAuth)
+	}
+	digest := PQUploadAuthDigest(chainID, epoch, envelopeHash)
 	pub, err := crypto.SigToPub(digest.Bytes(), sig)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidPQUploadAuth, err)

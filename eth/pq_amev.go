@@ -220,7 +220,7 @@ func (b *EthAPIBackend) precheckPQSidecar(raw []byte, envCtx pqtpke.EnvelopeCont
 	envHash := antimev.ComputePQSidecarHash(raw)
 
 	// 1. Pre-Auth: verify sender's ECDSA upload signature before any state or ZK work.
-	if err := antimev.VerifyPQUploadAuthSig(sender, envCtx.Epoch, envHash, authSig); err != nil {
+	if err := antimev.VerifyPQUploadAuthSig(sender, b.ChainConfig().ChainID, envCtx.Epoch, envHash, authSig); err != nil {
 		return common.Hash{}, fmt.Errorf("%w: %w", errPQPeerMisbehavior, err)
 	}
 
