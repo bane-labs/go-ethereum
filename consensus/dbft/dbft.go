@@ -559,10 +559,9 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 	if isV3 {
 		// ExtraV3 keeps header.Extra immutable after Commit so BlockHash(H) is
 		// 100% deterministic across all validators regardless of Commit order.
-		// Attach the Commit witness off-header for tip verification and persist
-		// it for embedding as LastCommit in block H+1.
+		// Attach the Commit witness off-header for tip verification; persist it
+		// only after PutBlock succeeds (or the canonical block is already present).
 		block = block.WithCommitWitness(witness)
-		c.SaveCommitWitness(block.Hash(), witness)
 	}
 
 	// Attach the computed block access list so it gets persisted alongside the
@@ -575,13 +574,18 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 
 	// Firstly, notify chain about new block.
 	if err := c.blockQueue.PutBlock(block); err != nil {
-		// The block might already be added via the regular network
-		// interaction.
+		// The block might already have been added via regular network sync.
+		// If it is not on the canonical chain, return an error so dBFT does not
+		// mark the height processed and deadlock waiting for chainHeadEvents.
 		if h := c.chain.GetHeaderByNumber(block.Number().Uint64()); h == nil {
-			log.Warn("error on enqueue block", "error", err.Error())
+			log.Warn("error on enqueue block", "number", block.NumberU64(), "hash", block.Hash(), "error", err.Error())
+			return fmt.Errorf("failed to enqueue block %d (%s): %w", block.NumberU64(), block.Hash(), err)
 		}
 	}
 
+	if isV3 {
+		c.SaveCommitWitness(block.Hash(), witness)
+	}
 	c.postBlock(block.Header(), state)
 	c.cleanupConfirmedPQSidecars(dbftBlock.pqSidecarHashes)
 	return nil
