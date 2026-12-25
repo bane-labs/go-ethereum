@@ -1738,6 +1738,19 @@ func (c *DBFT) newPreBlockFromContext(sealingProposal *types.Header) *PreBlock {
 		round = uint32(c.dkgSnapshot.Round - 1)
 	}
 	isPQ := c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number)
+	var parentHeader *types.Header
+	if isPQ {
+		parentNum := h.Number.Uint64() - 1
+		parentHeader = c.chain.GetHeader(h.ParentHash, parentNum)
+		if parentHeader != nil && c.backend != nil {
+			if onChainRound, err := getRoundNumber(c.backend, nil, parentHeader); err == nil {
+				round = uint32(onChainRound)
+				if c.dkgSnapshot != nil && c.dkgSnapshot.Round != onChainRound+1 {
+					c.dkgSnapshot.Round = onChainRound + 1
+				}
+			}
+		}
+	}
 	res := &PreBlock{
 		header:                 h,
 		dkgRound:               round,
@@ -1750,7 +1763,6 @@ func (c *DBFT) newPreBlockFromContext(sealingProposal *types.Header) *PreBlock {
 		}
 		res.txSigner = types.MakeSigner(c.chain.Config(), h.Number, h.Time)
 		parentNum := h.Number.Uint64() - 1
-		parentHeader := c.chain.GetHeader(h.ParentHash, parentNum)
 		if round > 0 {
 			res.pqCommitteeCurr = c.getPQCommittee(round, nil, parentHeader)
 		}
@@ -1963,8 +1975,8 @@ func (c *DBFT) postBlock(h *types.Header, state *state.StateDB) {
 				"error", err)
 		}
 
-		// handle DKG
-		if c.lastIndex >= uint64(c.config.dkgEnablingHeight) {
+		// handle DKG / PQ key sync
+		if c.shouldRunDKG(h) {
 			c.lock.RLock()
 			ks := c.amevKeystore
 			c.lock.RUnlock()
@@ -1974,6 +1986,16 @@ func (c *DBFT) postBlock(h *types.Header, state *state.StateDB) {
 			}
 		}
 	}
+}
+
+func (c *DBFT) shouldRunDKG(h *types.Header) bool {
+	if h == nil || h.Number == nil {
+		return false
+	}
+	if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number) {
+		return true
+	}
+	return c.config.dkgEnablingHeight >= 0 && h.Number.Uint64() >= uint64(c.config.dkgEnablingHeight)
 }
 
 // Author implements consensus.Engine, returning the Ethereum address recovered
@@ -2745,7 +2767,7 @@ func (c *DBFT) Start(chain ChainHeaderReader, inserter ChainInsertFn, fs FSWrite
 					"hash", c.lastBlockHash,
 					"error", err)
 			}
-			if c.lastIndex >= uint64(c.config.dkgEnablingHeight) {
+			if c.shouldRunDKG(currHeader) {
 				c.lock.RLock()
 				ks := c.amevKeystore
 				c.lock.RUnlock()
