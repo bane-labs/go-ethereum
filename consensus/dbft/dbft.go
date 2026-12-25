@@ -942,8 +942,11 @@ func (c *DBFT) verifyCommitCb(p dbft.ConsensusPayload[common.Hash, *types.Transa
 // verifyPrepareRequestCb is a dbft library setting callback.
 func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *types.Transaction]) error {
 	req := p.GetPrepareRequest().(*prepareRequest)
-	if req.SealingProposal == nil || req.SealingProposal.Number == nil || req.SealingProposal.Number.Sign() <= 0 {
+	if req.SealingProposal == nil || req.SealingProposal.Number == nil || req.SealingProposal.Number.Sign() <= 0 || !req.SealingProposal.Number.IsUint64() {
 		return errors.New("failed to verify PrepareRequest: invalid sealing proposal")
+	}
+	if req.SealingProposal.Number.Uint64() != uint64(c.dbft.BlockIndex) {
+		return fmt.Errorf("failed to verify PrepareRequest: proposal height %d does not match expected %d", req.SealingProposal.Number.Uint64(), c.dbft.BlockIndex)
 	}
 	// Do not verify MixDigest since it depends on block state and will be verified once all transactions
 	// are fetched.
@@ -997,12 +1000,29 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 			return fmt.Errorf("invalid parent: parent's witness verification failed: %w", err)
 		}
 
+		// Verify that updating parent's Extra preserves honestSealHash and yields
+		// the exact ParentHash declared in SealingProposal before persisting it.
+		updatedParentHeader := types.CopyHeader(parentHeader)
+		updatedParentHeader.Extra = req.ParentExtra
+		updatedSealHash, err := honestSealHash(updatedParentHeader)
+		if err != nil {
+			return fmt.Errorf("invalid parent: failed to compute updated parent honest seal hash: %w", err)
+		}
+		if !bytes.Equal(updatedSealHash, c.lastBlockSealHash) {
+			return fmt.Errorf("invalid parent: updated parent honest seal hash mismatch: expected %s, got %s",
+				hex.EncodeToString(c.lastBlockSealHash), hex.EncodeToString(updatedSealHash))
+		}
+		updatedParent := parent.WithSeal(updatedParentHeader)
+		if updatedParent.Hash() != req.SealingProposal.ParentHash {
+			return fmt.Errorf("invalid parent: updated parent hash %s does not match proposal ParentHash %s",
+				updatedParent.Hash(), req.SealingProposal.ParentHash)
+		}
+
 		// After that we assume that parent block is totally valid, and it can be inserted to chain.
 		// Internal fork resolving mechanism will deal with forks.
 		oldHash := c.lastBlockHash
 		oldExtra := c.lastBlockExtra
-		parentHeader.Extra = req.ParentExtra
-		err = c.blockQueue.PutBlock(parent.WithSeal(parentHeader))
+		err = c.blockQueue.PutBlock(updatedParent)
 		if err != nil {
 			err = fmt.Errorf("failed to enqueue parent with updated extra for height %d (old hash %s, new hash %s): %w",
 				req.SealingProposal.Number.Uint64()-1,
@@ -1014,6 +1034,7 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 			return err
 		}
 
+		parentHeader = updatedParentHeader
 		c.lastBlockHash = req.SealingProposal.ParentHash
 		c.lastBlockExtra = req.ParentExtra
 		c.dbft.PrevHash = req.SealingProposal.ParentHash
