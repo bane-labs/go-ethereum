@@ -1,7 +1,9 @@
 package pqtpke
 
 import (
+	"crypto/rand"
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/cloudflare/circl/kem/mlkem/mlkem768"
@@ -290,5 +292,259 @@ func TestMPCitHVE_RejectsCCAKEMCTReplay(t *testing.T) {
 	wantCom := computeMPCShareCommit(grafted.CommitteeID, eveCtx, grafted.CiphertextHash, 1, int(rep1.HiddenParty), 1, eveShare.Shares[1][:])
 	if wantCom != rep1.UnopenedPackages[0].Commit {
 		t.Fatal("expected honest rep 1 to remain intact")
+	}
+}
+
+func TestRain8FieldAndCipher(t *testing.T) {
+	// 1. Prove P(x) = x^256 + x^10 + x^5 + x^2 + 1 is irreducible over F_2:
+	//    Since 256 = 2^8, P is irreducible iff x^{2^256} == x (mod P) and
+	//    x^{2^128} != x (mod P) and gcd(x^{2^128} + x, P) == 1.
+	x := gf256Elem{2, 0, 0, 0}
+	cur := x
+	var xPow128 gf256Elem
+	for i := 1; i <= 256; i++ {
+		cur = gf256Mul(cur, cur)
+		if i == 128 {
+			xPow128 = cur
+		}
+	}
+	if cur != x {
+		t.Fatalf("x^(2^256) != x mod P: got %x", cur)
+	}
+	diff128 := gf256Add(xPow128, x)
+	if gf256IsZero(diff128) {
+		t.Fatal("x^(2^128) == x mod P: polynomial is reducible")
+	}
+	// If diff128 has a multiplicative inverse mod P, then gcd(diff128, P) == 1.
+	if gf256Mul(diff128, gf256Inv(diff128)) != gf256One {
+		t.Fatal("gcd(x^(2^128)+x, P) != 1: polynomial is reducible")
+	}
+
+	// 2. Field axioms and inversion on random elements.
+	if !gf256IsZero(gf256Inv(gf256Elem{})) {
+		t.Fatal("expected 0^-1 == 0")
+	}
+	for i := 0; i < 16; i++ {
+		var ab, bb, cb [32]byte
+		_, _ = io.ReadFull(rand.Reader, ab[:])
+		_, _ = io.ReadFull(rand.Reader, bb[:])
+		_, _ = io.ReadFull(rand.Reader, cb[:])
+		a, b, c := gf256FromBytes(ab), gf256FromBytes(bb), gf256FromBytes(cb)
+		if gf256Mul(a, b) != gf256Mul(b, a) {
+			t.Fatal("multiplication not commutative")
+		}
+		if gf256Mul(a, gf256Add(b, c)) != gf256Add(gf256Mul(a, b), gf256Mul(a, c)) {
+			t.Fatal("multiplication not distributive")
+		}
+		if !gf256IsZero(a) && gf256Mul(a, gf256Inv(a)) != gf256One {
+			t.Fatalf("a * a^-1 != 1 for %x", a)
+		}
+	}
+
+	// 3. Matrix linearity and full rank.
+	var ub, vb [32]byte
+	_, _ = io.ReadFull(rand.Reader, ub[:])
+	_, _ = io.ReadFull(rand.Reader, vb[:])
+	u, v := gf256FromBytes(ub), gf256FromBytes(vb)
+	for r := 0; r < rainRounds-1; r++ {
+		if !rainMatrixFullRank(&rainMatrices[r]) {
+			t.Fatalf("rainMatrices[%d] is not full rank", r)
+		}
+		lhs := rainMatVec(&rainMatrices[r], gf256Add(u, v))
+		rhs := gf256Add(rainMatVec(&rainMatrices[r], u), rainMatVec(&rainMatrices[r], v))
+		if lhs != rhs {
+			t.Fatalf("rainMatrices[%d] is not F_2-linear", r)
+		}
+	}
+
+	// 4. Rain-8 witness consistency and sensitivity.
+	var key [32]byte
+	_, _ = io.ReadFull(rand.Reader, key[:])
+	ctx := sampleContext()
+	commID := [32]byte{0x42}
+	xs, zs, tag1, ok := rainEvalWitness(key, commID, ctx)
+	if !ok {
+		t.Fatal("rainEvalWitness unexpectedly hit zero")
+	}
+	for r := 0; r < rainRounds; r++ {
+		if gf256Mul(xs[r], zs[r]) != gf256One {
+			t.Fatalf("round %d: x_r * z_r != 1", r)
+		}
+	}
+	tag2, ok := rainEvalTag(key, commID, ctx)
+	if !ok || tag1 != tag2 {
+		t.Fatal("rainEvalTag not deterministic")
+	}
+	keyFlip := key
+	keyFlip[0] ^= 0x01
+	tagFlip, ok := rainEvalTag(keyFlip, commID, ctx)
+	if !ok || tagFlip == tag1 {
+		t.Fatal("rainEvalTag did not change on 1-bit key flip")
+	}
+	ctxFlip := ctx
+	ctxFlip.TxNonce++
+	tagCtxFlip, ok := rainEvalTag(key, commID, ctxFlip)
+	if !ok || tagCtxFlip == tag1 {
+		t.Fatal("rainEvalTag did not change on context flip")
+	}
+}
+
+func TestMPCitHVE_Rain8RejectsTamperedProofFields(t *testing.T) {
+	_, committee := setupCommittee(t)
+	txCtx := sampleContext()
+	env, _, _, err := EncryptVerifiable(committee, txCtx, []byte("rain8 tamper test"))
+	if err != nil {
+		t.Fatalf("EncryptVerifiable: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(e *VerifiableEnvelope)
+	}{
+		{"KeyTag", func(e *VerifiableEnvelope) { e.KeyTag[0] ^= 0x01 }},
+		{"DeltaZ", func(e *VerifiableEnvelope) { e.RepProofs[0].DeltaZ[0][0] ^= 0x01 }},
+		{"DeltaC", func(e *VerifiableEnvelope) { e.RepProofs[0].DeltaC[0] ^= 0x01 }},
+		{"Alpha", func(e *VerifiableEnvelope) { e.RepProofs[0].Alpha[0][0] ^= 0x01 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := *env
+			cp.RepProofs = env.RepProofs
+			tc.mutate(&cp)
+			if _, err := VerifyEnvelopeProof(committee, txCtx, &cp); err == nil {
+				t.Fatalf("expected VerifyEnvelopeProof to reject tampered %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestMPCitHVE_SchrodingerEnvelopeConsistentAcrossAllSubsets(t *testing.T) {
+	sks, committee := setupCommittee(t)
+	txCtx := sampleContext()
+	plaintext := []byte("deterministic consensus decryption across all 5-of-7 subsets")
+
+	env, nonce, ciphertext, err := EncryptVerifiable(committee, txCtx, plaintext)
+	if err != nil {
+		t.Fatalf("EncryptVerifiable: %v", err)
+	}
+	cache, err := VerifyEnvelopeProof(committee, txCtx, env)
+	if err != nil {
+		t.Fatalf("VerifyEnvelopeProof: %v", err)
+	}
+
+	// Collect all 7 honest validator shares.
+	allShares := make([]VerifiableDecryptionShare, DefaultTotal)
+	for i := 0; i < DefaultTotal; i++ {
+		ds, err := PartialDecryptVerifiable(sks[i], i+1, committee, txCtx, env)
+		if err != nil {
+			t.Fatalf("PartialDecryptVerifiable node %d: %v", i+1, err)
+		}
+		allShares[i] = *ds
+	}
+
+	// Simulate a single-rep grinded Schrödinger's Envelope on rep 0:
+	// Give nodes 1..7 shares of a degree-6 polynomial (inconsistent across 5-of-7 subsets)
+	// with matching Commitments so every share passes Commit verification on rep 0,
+	// while reps 1..27 remain honest.
+	schrodinger := *env
+	schrodinger.RepProofs = env.RepProofs
+	schrodinger.RepProofs[0].UnopenedPackages = append([]VerifiableNodePackage(nil), env.RepProofs[0].UnopenedPackages...)
+	for i := 0; i < DefaultTotal; i++ {
+		if i >= 4 {
+			// Perturb nodes 5..7 on rep 0 so different 5-of-7 subsets interpolate different keys.
+			allShares[i].Shares[0][0] ^= byte(0x50 + i)
+		} else {
+			// Also perturb nodes 1..4 on rep 0 to a different fake secret (fails Rain-8 KeyTag).
+			allShares[i].Shares[0][1] ^= 0x77
+		}
+		schrodinger.RepProofs[0].UnopenedPackages[i].Commit = computeMPCShareCommit(
+			schrodinger.CommitteeID,
+			txCtx,
+			schrodinger.CiphertextHash,
+			0,
+			int(schrodinger.RepProofs[0].HiddenParty),
+			i+1,
+			allShares[i].Shares[0][:],
+		)
+	}
+
+	// Every single one of the C(7,5) = 21 5-of-7 subsets must skip forged rep 0
+	// via Rain-8 KeyTag verification and deterministically recover plaintext via rep 1.
+	subsets := 0
+	for a := 0; a < 7; a++ {
+		for b := a + 1; b < 7; b++ {
+			for c := b + 1; c < 7; c++ {
+				for d := c + 1; d < 7; d++ {
+					for e := d + 1; e < 7; e++ {
+						sub := []VerifiableDecryptionShare{allShares[a], allShares[b], allShares[c], allShares[d], allShares[e]}
+						recovered, rejected, err := AggregateDecryptWithCache(committee, txCtx, &schrodinger, cache, nonce, ciphertext, sub)
+						if err != nil {
+							t.Fatalf("subset {%d,%d,%d,%d,%d} failed: %v", a+1, b+1, c+1, d+1, e+1, err)
+						}
+						if len(rejected) != 0 || string(recovered) != string(plaintext) {
+							t.Fatalf("subset {%d,%d,%d,%d,%d} mismatch: rejected=%v got=%q", a+1, b+1, c+1, d+1, e+1, rejected, recovered)
+						}
+						subsets++
+					}
+				}
+			}
+		}
+	}
+	if subsets != 21 {
+		t.Fatalf("expected 21 subsets, got %d", subsets)
+	}
+
+	// Also verify 6-of-7 and 7-of-7 subsets (triggers Shamir polynomial consistency pruning).
+	recovered, rejected, err := AggregateDecryptWithCache(committee, txCtx, &schrodinger, cache, nonce, ciphertext, allShares)
+	if err != nil || len(rejected) != 0 || string(recovered) != string(plaintext) {
+		t.Fatalf("7-of-7 decryption failed: err=%v rejected=%v got=%q", err, rejected, recovered)
+	}
+}
+
+func TestMPCitHVE_GarbageCiphertextDeterministicFallback(t *testing.T) {
+	sks, committee := setupCommittee(t)
+	txCtx := sampleContext()
+
+	env, nonce, ciphertext, err := EncryptVerifiable(committee, txCtx, []byte("original payload"))
+	if err != nil {
+		t.Fatalf("EncryptVerifiable: %v", err)
+	}
+	cache, err := VerifyEnvelopeProof(committee, txCtx, env)
+	if err != nil {
+		t.Fatalf("VerifyEnvelopeProof: %v", err)
+	}
+
+	// Replace ciphertext with garbage and update CiphertextHash + commitments as a malicious
+	// sender who encrypts junk ciphertext under a valid Rain-8 KeyTag.
+	badCipher := append([]byte(nil), ciphertext...)
+	badCipher[len(badCipher)-1] ^= 0xff
+	allShares := make([]VerifiableDecryptionShare, DefaultTotal)
+	for i := 0; i < DefaultTotal; i++ {
+		ds, err := PartialDecryptVerifiable(sks[i], i+1, committee, txCtx, env)
+		if err != nil {
+			t.Fatalf("PartialDecryptVerifiable node %d: %v", i+1, err)
+		}
+		allShares[i] = *ds
+	}
+	junkEnv := *env
+	junkEnv.CiphertextHash = ComputeCiphertextHash(nonce, badCipher)
+	junkEnv.RepProofs = env.RepProofs
+	for j := 0; j < MPCRepetitions; j++ {
+		junkEnv.RepProofs[j].UnopenedPackages = append([]VerifiableNodePackage(nil), env.RepProofs[j].UnopenedPackages...)
+		for i := 0; i < DefaultTotal; i++ {
+			junkEnv.RepProofs[j].UnopenedPackages[i].Commit = computeMPCShareCommit(
+				junkEnv.CommitteeID, txCtx, junkEnv.CiphertextHash, j, int(junkEnv.RepProofs[j].HiddenParty), i+1, allShares[i].Shares[j][:],
+			)
+		}
+	}
+
+	for _, subIdx := range [][]int{{0, 1, 2, 3, 4}, {2, 3, 4, 5, 6}, {0, 2, 4, 5, 6}} {
+		sub := make([]VerifiableDecryptionShare, len(subIdx))
+		for k, idx := range subIdx {
+			sub[k] = allShares[idx]
+		}
+		if _, _, err := AggregateDecryptWithCache(committee, txCtx, &junkEnv, cache, nonce, badCipher, sub); !errors.Is(err, ErrCiphertextAuthFailed) {
+			t.Fatalf("subset %v expected ErrCiphertextAuthFailed, got %v", subIdx, err)
+		}
 	}
 }

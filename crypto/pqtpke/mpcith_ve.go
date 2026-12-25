@@ -86,21 +86,25 @@ type VerifiableNodePackage struct {
 	Commit      [MPCCommitSize]byte
 }
 
-// VerifiableRepProof holds the MPCitH-VE opening and unopened ML-KEM-768 packages for one repetition.
+// VerifiableRepProof holds the MPCitH-VE opening, Rain-8 Baum-Nof check transcript,
+// and unopened ML-KEM-768 packages for one repetition.
 type VerifiableRepProof struct {
 	HiddenParty      uint8
 	SeedOpening      [MPCLogParties][MPCSeedSize]byte
-	DeltaPoly        []byte                  // AESKeySize * Threshold bytes iff HiddenParty != 0
-	UnopenedPackages []VerifiableNodePackage // committee.Total packages for HiddenParty
+	DeltaPoly        []byte                   // AESKeySize * Threshold bytes iff HiddenParty != 0
+	DeltaZ           [rainRounds - 1][32]byte // party 0 inversion witness corrections (always present)
+	DeltaC           [32]byte                 // party 0 batched inner-product mask correction (always present)
+	Alpha            [rainRounds][32]byte     // Round 2 masked inputs alpha_r = eps_r * x_r ^ a_r
+	UnopenedPackages []VerifiableNodePackage  // committee.Total packages for HiddenParty
 }
 
-// VerifiableEnvelope stores the 168-bit MPCitH-VE proof and RepHashes bound to
-// an on-chain AES-256-GCM ciphertext via CiphertextHash, enabling early-abort
-// verification on invalid proofs without carrying variable-length ciphertext
-// in the off-chain sidecar.
+// VerifiableEnvelope stores the 168-bit MPCitH-VE proof, Rain-8 cross-repetition
+// key-binding tag, and RepHashes bound to an on-chain AES-256-GCM ciphertext via
+// CiphertextHash, without carrying variable-length ciphertext in the off-chain sidecar.
 type VerifiableEnvelope struct {
 	CommitteeID    [32]byte // committee.KEMCommitteeID()
 	CiphertextHash [32]byte // ComputeCiphertextHash(nonce, ciphertext)
+	KeyTag         [32]byte // Rain-8 binding tag y = Rain8(seedKey, committeeID, txCtx)
 	RepHashes      [MPCRepetitions][MPCCommitSize]byte
 	RepProofs      [MPCRepetitions]VerifiableRepProof
 }
@@ -161,11 +165,13 @@ func UnmarshalVerifiableDecryptionShare(data []byte) (*VerifiableDecryptionShare
 	return UnmarshalSharePayload(nodeID, data[4:])
 }
 
+const rainRepProofBytes = (rainRounds-1)*32 + 32 + rainRounds*32
+
 // ProofBytes returns the exact canonical serialized byte length of the proof envelope.
 func (e *VerifiableEnvelope) ProofBytes() int {
-	total := 1 + 32 + 32 + MPCRepetitions*MPCCommitSize
+	total := 1 + 32 + 32 + 32 + MPCRepetitions*MPCCommitSize
 	for j := range e.RepProofs {
-		total += 1 + MPCLogParties*MPCSeedSize + len(e.RepProofs[j].DeltaPoly) + len(e.RepProofs[j].UnopenedPackages)*VerifiableNodePackageBytes
+		total += 1 + MPCLogParties*MPCSeedSize + len(e.RepProofs[j].DeltaPoly) + rainRepProofBytes + len(e.RepProofs[j].UnopenedPackages)*VerifiableNodePackageBytes
 	}
 	return total
 }
@@ -183,6 +189,8 @@ func (e *VerifiableEnvelope) MarshalBinary() ([]byte, error) {
 	copy(out[off:off+32], e.CommitteeID[:])
 	off += 32
 	copy(out[off:off+32], e.CiphertextHash[:])
+	off += 32
+	copy(out[off:off+32], e.KeyTag[:])
 	off += 32
 
 	for j := 0; j < MPCRepetitions; j++ {
@@ -212,6 +220,16 @@ func (e *VerifiableEnvelope) MarshalBinary() ([]byte, error) {
 			copy(out[off:off+len(rp.DeltaPoly)], rp.DeltaPoly)
 			off += len(rp.DeltaPoly)
 		}
+		for r := 0; r < rainRounds-1; r++ {
+			copy(out[off:off+32], rp.DeltaZ[r][:])
+			off += 32
+		}
+		copy(out[off:off+32], rp.DeltaC[:])
+		off += 32
+		for r := 0; r < rainRounds; r++ {
+			copy(out[off:off+32], rp.Alpha[r][:])
+			off += 32
+		}
 		for i := range rp.UnopenedPackages {
 			pkg := &rp.UnopenedPackages[i]
 			copy(out[off:off+mlkem768.CiphertextSize], pkg.KEMCT[:])
@@ -234,7 +252,7 @@ func UnmarshalVerifiableEnvelope(data []byte, threshold, total int) (*Verifiable
 	if threshold < 1 || total < threshold || total > 255 {
 		return nil, fmt.Errorf("invalid committee parameters (%d, %d)", threshold, total)
 	}
-	const fixedHeader = 1 + 32 + 32
+	const fixedHeader = 1 + 32 + 32 + 32
 	if len(data) < fixedHeader+MPCRepetitions*MPCCommitSize {
 		return nil, fmt.Errorf("verifiable envelope too short: got %d bytes", len(data))
 	}
@@ -249,6 +267,8 @@ func UnmarshalVerifiableEnvelope(data []byte, threshold, total int) (*Verifiable
 	copy(env.CommitteeID[:], data[off:off+32])
 	off += 32
 	copy(env.CiphertextHash[:], data[off:off+32])
+	off += 32
+	copy(env.KeyTag[:], data[off:off+32])
 	off += 32
 
 	for j := 0; j < MPCRepetitions; j++ {
@@ -279,6 +299,19 @@ func UnmarshalVerifiableEnvelope(data []byte, threshold, total int) (*Verifiable
 			rp.DeltaPoly = make([]byte, polyLen)
 			copy(rp.DeltaPoly, data[off:off+polyLen])
 			off += polyLen
+		}
+		if len(data)-off < rainRepProofBytes {
+			return nil, fmt.Errorf("rep %d truncated Rain proof fields", j)
+		}
+		for r := 0; r < rainRounds-1; r++ {
+			copy(rp.DeltaZ[r][:], data[off:off+32])
+			off += 32
+		}
+		copy(rp.DeltaC[:], data[off:off+32])
+		off += 32
+		for r := 0; r < rainRounds; r++ {
+			copy(rp.Alpha[r][:], data[off:off+32])
+			off += 32
 		}
 		if len(data)-off < pkgsBytes {
 			return nil, fmt.Errorf("rep %d truncated unopened packages", j)
@@ -347,16 +380,13 @@ func computeMPCShareCommit(committeeID [32]byte, txCtx EnvelopeContext, cipherte
 	return out
 }
 
-func computeVerifiablePolyAAD(committeeID [32]byte, txCtx EnvelopeContext, allShares []Share) [MPCCommitSize]byte {
+func computeVerifiableKeyAAD(committeeID [32]byte, txCtx EnvelopeContext, keyTag [32]byte) [MPCCommitSize]byte {
 	h := sha3.New384()
 	ctxBytes := txCtx.Bytes()
-	h.Write([]byte("pqtpke-poly-aad-v2"))
+	h.Write([]byte("pqtpke-key-aad-v3"))
 	h.Write(committeeID[:])
 	h.Write(ctxBytes[:])
-	for _, s := range allShares {
-		h.Write([]byte{s.X})
-		h.Write(s.Y)
-	}
+	h.Write(keyTag[:])
 	var out [MPCCommitSize]byte
 	h.Sum(out[:0])
 	return out
@@ -429,9 +459,16 @@ func reconstructSeedTree(opening *[MPCLogParties][MPCSeedSize]byte, hiddenParty 
 	return partySeeds, partyKnown
 }
 
-func derivePartyTape(rep, party, threshold, total int, seed [MPCSeedSize]byte) (randPoly []byte, kemSeeds [][mlkem768.EncapsulationSeedSize]byte) {
+type partyRainTape struct {
+	randZ [rainRounds - 1]gf256Elem
+	randA [rainRounds]gf256Elem
+	randC gf256Elem
+}
+
+func derivePartyTape(rep, party, threshold, total int, seed [MPCSeedSize]byte) (randPoly []byte, kemSeeds [][mlkem768.EncapsulationSeedSize]byte, rain partyRainTape) {
 	polyLen := AESKeySize * threshold
-	totalBytes := polyLen + total*mlkem768.EncapsulationSeedSize
+	rainBytes := (rainRounds-1)*32 + rainRounds*32 + 32
+	totalBytes := polyLen + total*mlkem768.EncapsulationSeedSize + rainBytes
 	buf := make([]byte, totalBytes)
 
 	var hdr [8]byte
@@ -439,7 +476,7 @@ func derivePartyTape(rep, party, threshold, total int, seed [MPCSeedSize]byte) (
 	binary.BigEndian.PutUint32(hdr[4:8], uint32(party))
 
 	xof := sha3.NewShake256()
-	_, _ = xof.Write([]byte("pqtpke-party-v2"))
+	_, _ = xof.Write([]byte("pqtpke-party-v3"))
 	_, _ = xof.Write(hdr[:])
 	_, _ = xof.Write(seed[:])
 	_, _ = xof.Read(buf)
@@ -452,7 +489,24 @@ func derivePartyTape(rep, party, threshold, total int, seed [MPCSeedSize]byte) (
 		copy(kemSeeds[i][:], buf[off:off+mlkem768.EncapsulationSeedSize])
 		off += mlkem768.EncapsulationSeedSize
 	}
-	return randPoly, kemSeeds
+	for r := 0; r < rainRounds-1; r++ {
+		rain.randZ[r] = gf256FromSlice(buf[off : off+32])
+		off += 32
+	}
+	for r := 0; r < rainRounds; r++ {
+		rain.randA[r] = gf256FromSlice(buf[off : off+32])
+		off += 32
+	}
+	rain.randC = gf256FromSlice(buf[off : off+32])
+	return randPoly, kemSeeds, rain
+}
+
+func extractKeyShare(coeffs []byte, threshold int) gf256Elem {
+	var raw [32]byte
+	for b := 0; b < AESKeySize; b++ {
+		raw[b] = coeffs[b*threshold]
+	}
+	return gf256FromBytes(raw)
 }
 
 func evalShamirPoly(coeffs []byte, threshold int, x byte) []byte {
@@ -472,7 +526,17 @@ func newRepHasher(committeeID [32]byte, rep int) hash.Hash {
 	h := sha3.New384()
 	var buf [4]byte
 	binary.BigEndian.PutUint32(buf[:], uint32(rep))
-	h.Write([]byte("pqtpke-mpc-rep-v2"))
+	h.Write([]byte("pqtpke-mpc-rep-v3"))
+	h.Write(committeeID[:])
+	h.Write(buf[:])
+	return h
+}
+
+func newRound2RepHasher(committeeID [32]byte, rep int) hash.Hash {
+	h := sha3.New384()
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], uint32(rep))
+	h.Write([]byte("pqtpke-mpc-r2-v3"))
 	h.Write(committeeID[:])
 	h.Write(buf[:])
 	return h
@@ -484,6 +548,61 @@ func writePartyPackagesHash(h hash.Hash, pkgs []VerifiableNodePackage) {
 		h.Write(pkgs[i].MaskedShare[:])
 		h.Write(pkgs[i].Commit[:])
 	}
+}
+
+func writeRainDeltasHash(h hash.Hash, deltaZ *[rainRounds - 1][32]byte, deltaC *[32]byte) {
+	for r := 0; r < rainRounds-1; r++ {
+		h.Write(deltaZ[r][:])
+	}
+	h.Write(deltaC[:])
+}
+
+func computePartyRainRound2(
+	party int,
+	kp gf256Elem,
+	yElem gf256Elem,
+	ctxSalt gf256Elem,
+	tape *partyRainTape,
+	deltaZ *[rainRounds - 1]gf256Elem,
+	deltaC gf256Elem,
+	eps *[rainRounds]gf256Elem,
+	epsSum gf256Elem,
+	alpha *[rainRounds]gf256Elem,
+) (alphaP [rainRounds]gf256Elem, vp gf256Elem) {
+	var zp [rainRounds]gf256Elem
+	for r := 0; r < rainRounds-1; r++ {
+		zp[r] = tape.randZ[r]
+		if party == 0 {
+			zp[r] = gf256Add(zp[r], deltaZ[r])
+		}
+	}
+	zp[rainRounds-1] = kp
+	if party == 0 {
+		zp[rainRounds-1] = gf256Add(zp[rainRounds-1], yElem)
+	}
+
+	var xp [rainRounds]gf256Elem
+	xp[0] = kp
+	if party == 0 {
+		xp[0] = gf256Add(xp[0], gf256Add(rainRC[0], ctxSalt))
+	}
+	for r := 1; r < rainRounds; r++ {
+		xp[r] = gf256Add(rainMatVec(&rainMatrices[r-1], zp[r-1]), kp)
+		if party == 0 {
+			xp[r] = gf256Add(xp[r], rainRC[r])
+		}
+	}
+
+	vp = tape.randC
+	if party == 0 {
+		vp = gf256Add(vp, deltaC)
+		vp = gf256Add(vp, epsSum)
+	}
+	for r := 0; r < rainRounds; r++ {
+		alphaP[r] = gf256Add(gf256Mul(eps[r], xp[r]), tape.randA[r])
+		vp = gf256Add(vp, gf256Mul(alpha[r], zp[r]))
+	}
+	return alphaP, vp
 }
 
 func parallelRepsAbortable(aborted *atomic.Bool, fn func(j int) error) error {
@@ -526,15 +645,43 @@ func parallelRepsAbortable(aborted *atomic.Bool, fn func(j int) error) error {
 	return firstErr
 }
 
-func deriveFSChallenges(committeeID [32]byte, txCtx EnvelopeContext, ciphertextHash [32]byte, repHashes *[MPCRepetitions][MPCCommitSize]byte) [MPCRepetitions]uint8 {
+func deriveRainChallenges(committeeID [32]byte, txCtx EnvelopeContext, ciphertextHash [32]byte, keyTag [32]byte, repHashes *[MPCRepetitions][MPCCommitSize]byte) ([MPCCommitSize]byte, [MPCRepetitions][rainRounds]gf256Elem) {
 	ctxBytes := txCtx.Bytes()
-	xof := sha3.NewShake256()
-	_, _ = xof.Write([]byte("pqtpke-mpcith-fs-v2"))
-	_, _ = xof.Write(committeeID[:])
-	_, _ = xof.Write(ctxBytes[:])
-	_, _ = xof.Write(ciphertextHash[:])
+	h := sha3.New384()
+	h.Write([]byte("pqtpke-rain-ch1-v3"))
+	h.Write(committeeID[:])
+	h.Write(ctxBytes[:])
+	h.Write(ciphertextHash[:])
+	h.Write(keyTag[:])
 	for j := 0; j < MPCRepetitions; j++ {
-		_, _ = xof.Write(repHashes[j][:])
+		h.Write(repHashes[j][:])
+	}
+	var h1 [MPCCommitSize]byte
+	h.Sum(h1[:0])
+
+	xof := sha3.NewShake256()
+	_, _ = xof.Write([]byte("pqtpke-rain-eps-v3"))
+	_, _ = xof.Write(h1[:])
+	var eps [MPCRepetitions][rainRounds]gf256Elem
+	var raw [32]byte
+	for j := 0; j < MPCRepetitions; j++ {
+		for r := 0; r < rainRounds; r++ {
+			_, _ = xof.Read(raw[:])
+			eps[j][r] = gf256FromBytes(raw)
+		}
+	}
+	return h1, eps
+}
+
+func deriveFSChallenges(h1 [MPCCommitSize]byte, alphas *[MPCRepetitions][rainRounds][32]byte, round2Hashes *[MPCRepetitions][MPCCommitSize]byte) [MPCRepetitions]uint8 {
+	xof := sha3.NewShake256()
+	_, _ = xof.Write([]byte("pqtpke-mpcith-fs-v3"))
+	_, _ = xof.Write(h1[:])
+	for j := 0; j < MPCRepetitions; j++ {
+		for r := 0; r < rainRounds; r++ {
+			_, _ = xof.Write(alphas[j][r][:])
+		}
+		_, _ = xof.Write(round2Hashes[j][:])
 	}
 	var raw [MPCRepetitions]byte
 	_, _ = xof.Read(raw[:])
@@ -588,7 +735,7 @@ func unmaskVerifiableNodePackage(kemSK *mlkem768.PrivateKey, committeeID [32]byt
 }
 
 // EncryptVerifiable encrypts plaintext with AES-256-GCM bound to txCtx and produces a 168-bit+
-// MPCitH-VE proof (ML-KEM-768, N=64, tau=28, 24B seeds, SHA3-384, salt-free).
+// MPCitH-VE proof (ML-KEM-768, N=64, tau=28, 24B seeds, SHA3-384, Rain-8 cross-rep key binding).
 // It returns the proof-only VerifiableEnvelope (for the off-chain PQSidecar) together with the
 // AES-256-GCM nonce and ciphertext (for inline embedding in the on-chain V2 Envelope tx).
 func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, plaintext []byte) (*VerifiableEnvelope, [12]byte, []byte, error) {
@@ -601,13 +748,37 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 		return nil, zeroNonce, nil, fmt.Errorf("plaintext too large: %d bytes", len(plaintext))
 	}
 
-	var aesKey [AESKeySize]byte
-	if _, err := io.ReadFull(rand.Reader, aesKey[:]); err != nil {
-		return nil, zeroNonce, nil, err
+	committeeID := committee.KEMCommitteeID()
+
+	var (
+		seedKey [AESKeySize]byte
+		xs, zs  [rainRounds]gf256Elem
+		keyTag  [32]byte
+	)
+	for {
+		if _, err := io.ReadFull(rand.Reader, seedKey[:]); err != nil {
+			return nil, zeroNonce, nil, err
+		}
+		var ok bool
+		xs, zs, keyTag, ok = rainEvalWitness(seedKey, committeeID, txCtx)
+		if ok {
+			break
+		}
 	}
 	defer func() {
-		for i := range aesKey {
-			aesKey[i] = 0
+		for i := range seedKey {
+			seedKey[i] = 0
+		}
+		for r := range xs {
+			xs[r] = gf256Elem{}
+			zs[r] = gf256Elem{}
+		}
+	}()
+
+	gcmKey := deriveRainGCMKey(seedKey)
+	defer func() {
+		for i := range gcmKey {
+			gcmKey[i] = 0
 		}
 	}()
 
@@ -619,24 +790,15 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 		}
 	}()
 	for b := 0; b < AESKeySize; b++ {
-		coeffs[b*committee.Threshold] = aesKey[b]
+		coeffs[b*committee.Threshold] = seedKey[b]
 		if _, err := io.ReadFull(rand.Reader, coeffs[b*committee.Threshold+1:(b+1)*committee.Threshold]); err != nil {
 			return nil, zeroNonce, nil, err
 		}
 	}
 
-	shares := make([]Share, committee.Total)
-	for i, nodePub := range committee.Nodes {
-		shares[i] = Share{
-			X: byte(nodePub.ID),
-			Y: evalShamirPoly(coeffs, committee.Threshold, byte(nodePub.ID)),
-		}
-	}
+	aad := computeVerifiableKeyAAD(committeeID, txCtx, keyTag)
 
-	committeeID := committee.KEMCommitteeID()
-	aad := computeVerifiablePolyAAD(committeeID, txCtx, shares)
-
-	block, err := aes.NewCipher(aesKey[:])
+	block, err := aes.NewCipher(gcmKey[:])
 	if err != nil {
 		return nil, zeroNonce, nil, err
 	}
@@ -653,10 +815,17 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 	ctHash := ComputeCiphertextHash(nonce, ciphertext)
 
 	type repState struct {
-		tree      [2 * MPCParties][MPCSeedSize]byte
-		deltaPoly []byte
-		pkgs      [][]VerifiableNodePackage
-		hash      [MPCCommitSize]byte
+		tree        [2 * MPCParties][MPCSeedSize]byte
+		deltaPoly   []byte
+		deltaZ      [rainRounds - 1]gf256Elem
+		deltaZBytes [rainRounds - 1][32]byte
+		deltaC      gf256Elem
+		deltaCBytes [32]byte
+		aTotal      [rainRounds]gf256Elem
+		kShares     [MPCParties]gf256Elem
+		rainTapes   [MPCParties]partyRainTape
+		pkgs        [][]VerifiableNodePackage
+		hash        [MPCCommitSize]byte
 	}
 
 	states := make([]repState, MPCRepetitions)
@@ -667,21 +836,51 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 		}
 	}
 
+	// Round 1: build Shamir + ML-KEM packages and Rain-8 witness corrections.
 	_ = parallelRepsAbortable(nil, func(j int) error {
 		tree := buildSeedTree(rootSeeds[j])
 		randPolys := make([][]byte, MPCParties)
 		kemSeeds := make([][][mlkem768.EncapsulationSeedSize]byte, MPCParties)
+		var rainTapes [MPCParties]partyRainTape
 
 		deltaPoly := make([]byte, polyLen)
 		copy(deltaPoly, coeffs)
+		var (
+			deltaZ [rainRounds - 1]gf256Elem
+			aTotal [rainRounds]gf256Elem
+			cSum   gf256Elem
+		)
+		for r := 0; r < rainRounds-1; r++ {
+			deltaZ[r] = zs[r]
+		}
 		for p := 0; p < MPCParties; p++ {
-			randPolys[p], kemSeeds[p] = derivePartyTape(j, p, committee.Threshold, committee.Total, tree[MPCParties+p])
+			randPolys[p], kemSeeds[p], rainTapes[p] = derivePartyTape(j, p, committee.Threshold, committee.Total, tree[MPCParties+p])
 			for k := 0; k < polyLen; k++ {
 				deltaPoly[k] ^= randPolys[p][k]
 			}
+			for r := 0; r < rainRounds-1; r++ {
+				deltaZ[r] = gf256Add(deltaZ[r], rainTapes[p].randZ[r])
+			}
+			for r := 0; r < rainRounds; r++ {
+				aTotal[r] = gf256Add(aTotal[r], rainTapes[p].randA[r])
+			}
+			cSum = gf256Add(cSum, rainTapes[p].randC)
 		}
 
+		var cTrue gf256Elem
+		for r := 0; r < rainRounds; r++ {
+			cTrue = gf256Add(cTrue, gf256Mul(aTotal[r], zs[r]))
+		}
+		deltaC := gf256Add(cTrue, cSum)
+
+		var deltaZBytes [rainRounds - 1][32]byte
+		for r := 0; r < rainRounds-1; r++ {
+			deltaZBytes[r] = gf256ToBytes(deltaZ[r])
+		}
+		deltaCBytes := gf256ToBytes(deltaC)
+
 		pkgs := make([][]VerifiableNodePackage, MPCParties)
+		var kShares [MPCParties]gf256Elem
 		h := newRepHasher(committeeID, j)
 		for p := 0; p < MPCParties; p++ {
 			effPoly := randPolys[p]
@@ -691,6 +890,7 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 					effPoly[k] = randPolys[0][k] ^ deltaPoly[k]
 				}
 			}
+			kShares[p] = extractKeyShare(effPoly, committee.Threshold)
 			pkgs[p] = make([]VerifiableNodePackage, committee.Total)
 			for i, nodePub := range committee.Nodes {
 				sh := evalShamirPoly(effPoly, committee.Threshold, byte(nodePub.ID))
@@ -698,14 +898,22 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 			}
 			writePartyPackagesHash(h, pkgs[p])
 		}
+		writeRainDeltasHash(h, &deltaZBytes, &deltaCBytes)
 
 		var repHash [MPCCommitSize]byte
 		h.Sum(repHash[:0])
 		states[j] = repState{
-			tree:      tree,
-			deltaPoly: deltaPoly,
-			pkgs:      pkgs,
-			hash:      repHash,
+			tree:        tree,
+			deltaPoly:   deltaPoly,
+			deltaZ:      deltaZ,
+			deltaZBytes: deltaZBytes,
+			deltaC:      deltaC,
+			deltaCBytes: deltaCBytes,
+			aTotal:      aTotal,
+			kShares:     kShares,
+			rainTapes:   rainTapes,
+			pkgs:        pkgs,
+			hash:        repHash,
 		}
 		return nil
 	})
@@ -713,17 +921,59 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 	env := &VerifiableEnvelope{
 		CommitteeID:    committeeID,
 		CiphertextHash: ctHash,
+		KeyTag:         keyTag,
 	}
 	for j := 0; j < MPCRepetitions; j++ {
 		env.RepHashes[j] = states[j].hash
 	}
-	challenges := deriveFSChallenges(committeeID, txCtx, ctHash, &env.RepHashes)
+
+	// Challenge 1: derive global Rain-8 batching challenges across all repetitions.
+	h1, eps := deriveRainChallenges(committeeID, txCtx, ctHash, keyTag, &env.RepHashes)
+
+	// Round 2: compute masked inputs alpha_r and per-party Baum-Nof check shares.
+	ctxSalt := rainContextSalt(committeeID, txCtx)
+	yElem := gf256FromBytes(keyTag)
+	var (
+		alphas       [MPCRepetitions][rainRounds][32]byte
+		round2Hashes [MPCRepetitions][MPCCommitSize]byte
+	)
+	_ = parallelRepsAbortable(nil, func(j int) error {
+		st := &states[j]
+		var (
+			alphaElems [rainRounds]gf256Elem
+			epsSum     gf256Elem
+		)
+		for r := 0; r < rainRounds; r++ {
+			alphaElems[r] = gf256Add(gf256Mul(eps[j][r], xs[r]), st.aTotal[r])
+			alphas[j][r] = gf256ToBytes(alphaElems[r])
+			epsSum = gf256Add(epsSum, eps[j][r])
+		}
+
+		h2j := newRound2RepHasher(committeeID, j)
+		for p := 0; p < MPCParties; p++ {
+			alphaP, vp := computePartyRainRound2(p, st.kShares[p], yElem, ctxSalt, &st.rainTapes[p], &st.deltaZ, st.deltaC, &eps[j], epsSum, &alphaElems)
+			for r := 0; r < rainRounds; r++ {
+				b := gf256ToBytes(alphaP[r])
+				h2j.Write(b[:])
+			}
+			vb := gf256ToBytes(vp)
+			h2j.Write(vb[:])
+		}
+		h2j.Sum(round2Hashes[j][:0])
+		return nil
+	})
+
+	// Challenge 2: derive 28 hidden parties from Round 1 + Round 2 commitments.
+	challenges := deriveFSChallenges(h1, &alphas, &round2Hashes)
 
 	for j := 0; j < MPCRepetitions; j++ {
 		hidden := int(challenges[j])
 		rp := VerifiableRepProof{
 			HiddenParty:      uint8(hidden),
 			SeedOpening:      openSeedTree(&states[j].tree, hidden),
+			DeltaZ:           states[j].deltaZBytes,
+			DeltaC:           states[j].deltaCBytes,
+			Alpha:            alphas[j],
 			UnopenedPackages: states[j].pkgs[hidden],
 		}
 		if hidden != 0 {
@@ -735,8 +985,7 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 	return env, nonce, ciphertext, nil
 }
 
-// VerifyEnvelopeProof verifies the 168-bit MPCitH-VE proof without any secret keys.
-// Uses RepHashes for instant Fiat-Shamir pre-check and early-abort across workers on invalid proofs.
+// VerifyEnvelopeProof verifies the 168-bit MPCitH-VE + Rain-8 proof without any secret keys.
 func VerifyEnvelopeProof(committee *CommitteePublicKey, txCtx EnvelopeContext, env *VerifiableEnvelope) (*VerifiedEnvelopeCache, error) {
 	if committee == nil || env == nil {
 		return nil, errors.New("nil committee or verifiable envelope")
@@ -767,16 +1016,18 @@ func VerifyEnvelopeProof(committee *CommitteePublicKey, txCtx EnvelopeContext, e
 		}
 	}
 
-	expectedChallenges := deriveFSChallenges(env.CommitteeID, txCtx, env.CiphertextHash, &env.RepHashes)
-	for j := 0; j < MPCRepetitions; j++ {
-		if env.RepProofs[j].HiddenParty != expectedChallenges[j] {
-			return nil, fmt.Errorf("MPCitH-VE Fiat-Shamir challenge mismatch at repetition %d", j)
-		}
-	}
+	h1, eps := deriveRainChallenges(env.CommitteeID, txCtx, env.CiphertextHash, env.KeyTag, &env.RepHashes)
+	ctxSalt := rainContextSalt(env.CommitteeID, txCtx)
+	yElem := gf256FromBytes(env.KeyTag)
 
-	var openedXORs [MPCRepetitions][][AESKeySize]byte
+	var (
+		openedXORs   [MPCRepetitions][][AESKeySize]byte
+		alphas       [MPCRepetitions][rainRounds][32]byte
+		round2Hashes [MPCRepetitions][MPCCommitSize]byte
+	)
 	for j := 0; j < MPCRepetitions; j++ {
 		openedXORs[j] = make([][AESKeySize]byte, committee.Total)
+		alphas[j] = env.RepProofs[j].Alpha
 	}
 
 	var aborted atomic.Bool
@@ -786,6 +1037,27 @@ func VerifyEnvelopeProof(committee *CommitteePublicKey, txCtx EnvelopeContext, e
 		partySeeds, partyKnown := reconstructSeedTree(&rp.SeedOpening, hidden)
 		h := newRepHasher(env.CommitteeID, j)
 		partyPkgs := make([]VerifiableNodePackage, committee.Total)
+
+		var (
+			deltaZ     [rainRounds - 1]gf256Elem
+			alphaElems [rainRounds]gf256Elem
+			epsSum     gf256Elem
+		)
+		for r := 0; r < rainRounds-1; r++ {
+			deltaZ[r] = gf256FromBytes(rp.DeltaZ[r])
+		}
+		deltaC := gf256FromBytes(rp.DeltaC)
+		for r := 0; r < rainRounds; r++ {
+			alphaElems[r] = gf256FromBytes(rp.Alpha[r])
+			epsSum = gf256Add(epsSum, eps[j][r])
+		}
+
+		var (
+			alphaShares    [MPCParties][rainRounds]gf256Elem
+			vShares        [MPCParties]gf256Elem
+			openedAlphaSum [rainRounds]gf256Elem
+			openedVSum     gf256Elem
+		)
 
 		for p := 0; p < MPCParties; p++ {
 			if aborted.Load() {
@@ -798,7 +1070,7 @@ func VerifyEnvelopeProof(committee *CommitteePublicKey, txCtx EnvelopeContext, e
 			if !partyKnown[p] {
 				return fmt.Errorf("rep %d missing party %d seed", j, p)
 			}
-			randPoly, kemSeeds := derivePartyTape(j, p, committee.Threshold, committee.Total, partySeeds[p])
+			randPoly, kemSeeds, rainTape := derivePartyTape(j, p, committee.Threshold, committee.Total, partySeeds[p])
 			effPoly := randPoly
 			if p == 0 {
 				effPoly = make([]byte, polyLen)
@@ -814,18 +1086,52 @@ func VerifyEnvelopeProof(committee *CommitteePublicKey, txCtx EnvelopeContext, e
 				partyPkgs[i] = sealPartyPackage(&pks[i], env.CommitteeID, txCtx, env.CiphertextHash, j, p, nodePub.ID, sh, kemSeeds[i][:])
 			}
 			writePartyPackagesHash(h, partyPkgs)
+
+			kp := extractKeyShare(effPoly, committee.Threshold)
+			alphaP, vp := computePartyRainRound2(p, kp, yElem, ctxSalt, &rainTape, &deltaZ, deltaC, &eps[j], epsSum, &alphaElems)
+			alphaShares[p] = alphaP
+			vShares[p] = vp
+			for r := 0; r < rainRounds; r++ {
+				openedAlphaSum[r] = gf256Add(openedAlphaSum[r], alphaP[r])
+			}
+			openedVSum = gf256Add(openedVSum, vp)
 		}
 		if aborted.Load() {
 			return nil
 		}
+		writeRainDeltasHash(h, &rp.DeltaZ, &rp.DeltaC)
 		var computedHash [MPCCommitSize]byte
 		h.Sum(computedHash[:0])
 		if subtle.ConstantTimeCompare(computedHash[:], env.RepHashes[j][:]) != 1 {
 			return fmt.Errorf("MPCitH-VE repetition %d hash mismatch", j)
 		}
+
+		// Reconstruct hidden party's Round 2 shares from sum(alpha_p) = alpha and sum(v_p) = 0.
+		for r := 0; r < rainRounds; r++ {
+			alphaShares[hidden][r] = gf256Add(alphaElems[r], openedAlphaSum[r])
+		}
+		vShares[hidden] = openedVSum
+
+		h2j := newRound2RepHasher(env.CommitteeID, j)
+		for p := 0; p < MPCParties; p++ {
+			for r := 0; r < rainRounds; r++ {
+				b := gf256ToBytes(alphaShares[p][r])
+				h2j.Write(b[:])
+			}
+			vb := gf256ToBytes(vShares[p])
+			h2j.Write(vb[:])
+		}
+		h2j.Sum(round2Hashes[j][:0])
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+
+	expectedChallenges := deriveFSChallenges(h1, &alphas, &round2Hashes)
+	for j := 0; j < MPCRepetitions; j++ {
+		if env.RepProofs[j].HiddenParty != expectedChallenges[j] {
+			return nil, fmt.Errorf("MPCitH-VE Fiat-Shamir challenge mismatch at repetition %d", j)
+		}
 	}
 
 	envHash, err := env.EnvelopeHash()
@@ -871,24 +1177,16 @@ func PartialDecryptVerifiable(kemSK *mlkem768.PrivateKey, nodeID int, committee 
 	return out, nil
 }
 
-func openVerifiableThresholdGCM(committee *CommitteePublicKey, committeeID [32]byte, txCtx EnvelopeContext, nonce [12]byte, ciphertext []byte, validShares []Share) ([]byte, error) {
-	aesKey, err := CombineShamir(validShares, committee.Threshold)
-	if err != nil {
-		return nil, err
-	}
-
-	allShares := make([]Share, committee.Total)
-	for i := 0; i < committee.Total; i++ {
-		nodeID := byte(committee.Nodes[i].ID)
-		y, err := InterpolateAt(validShares, committee.Threshold, nodeID)
-		if err != nil {
-			return nil, err
+func openVerifiableSeedKeyGCM(committeeID [32]byte, txCtx EnvelopeContext, keyTag [32]byte, nonce [12]byte, ciphertext []byte, seedKey [AESKeySize]byte) ([]byte, error) {
+	gcmKey := deriveRainGCMKey(seedKey)
+	defer func() {
+		for i := range gcmKey {
+			gcmKey[i] = 0
 		}
-		allShares[i] = Share{X: nodeID, Y: y}
-	}
-	aad := computeVerifiablePolyAAD(committeeID, txCtx, allShares)
+	}()
+	aad := computeVerifiableKeyAAD(committeeID, txCtx, keyTag)
 
-	block, err := aes.NewCipher(aesKey)
+	block, err := aes.NewCipher(gcmKey[:])
 	if err != nil {
 		return nil, err
 	}
@@ -903,8 +1201,23 @@ func openVerifiableThresholdGCM(committee *CommitteePublicKey, committeeID [32]b
 	return plaintext, nil
 }
 
+func checkShamirConsistency(shares []Share, threshold int) bool {
+	if len(shares) <= threshold {
+		return true
+	}
+	base := shares[:threshold]
+	for k := threshold; k < len(shares); k++ {
+		expected, err := InterpolateAt(base, threshold, shares[k].X)
+		if err != nil || subtle.ConstantTimeCompare(expected, shares[k].Y) != 1 {
+			return false
+		}
+	}
+	return true
+}
+
 // AggregateDecryptWithCache recovers plaintext reusing pre-verified OpenedXORs (0ms re-verification),
-// filtering decryption shares per repetition so single-rep grinding cannot block >= t honest nodes.
+// verifying each repetition's recovered seedKey against the Rain-8 KeyTag so any 5-of-7 honest subset
+// deterministically recovers the unique true key (or deterministically returns ErrCiphertextAuthFailed).
 func AggregateDecryptWithCache(committee *CommitteePublicKey, txCtx EnvelopeContext, env *VerifiableEnvelope, cache *VerifiedEnvelopeCache, nonce [12]byte, ciphertext []byte, resp []VerifiableDecryptionShare) ([]byte, []int, error) {
 	if committee == nil || env == nil || cache == nil {
 		return nil, nil, errors.New("nil committee, envelope, or cache")
@@ -960,10 +1273,7 @@ func AggregateDecryptWithCache(committee *CommitteePublicKey, txCtx EnvelopeCont
 		}
 	}
 
-	var (
-		lastErr      error
-		hadThreshold bool
-	)
+	var lastErr error
 	for j := 0; j < MPCRepetitions; j++ {
 		var repShares []Share
 		for k, ds := range dedupResp {
@@ -982,19 +1292,34 @@ func AggregateDecryptWithCache(committee *CommitteePublicKey, txCtx EnvelopeCont
 			lastErr = fmt.Errorf("rep %d: only %d valid shares, need %d", j, len(repShares), committee.Threshold)
 			continue
 		}
-		hadThreshold = true
+		if !checkShamirConsistency(repShares, committee.Threshold) {
+			lastErr = fmt.Errorf("rep %d: inconsistent Shamir polynomial across %d shares", j, len(repShares))
+			continue
+		}
 
-		plaintext, err := openVerifiableThresholdGCM(committee, env.CommitteeID, txCtx, nonce, ciphertext, repShares)
+		rawSeedKey, err := CombineShamir(repShares, committee.Threshold)
 		if err != nil {
 			lastErr = err
 			continue
 		}
+		var seedKey [AESKeySize]byte
+		copy(seedKey[:], rawSeedKey)
+
+		// Verify Rain-8 key tag: skips any single-rep grinded bad repetition.
+		gotTag, ok := rainEvalTag(seedKey, env.CommitteeID, txCtx)
+		if !ok || subtle.ConstantTimeCompare(gotTag[:], env.KeyTag[:]) != 1 {
+			lastErr = fmt.Errorf("rep %d: Rain-8 key tag mismatch", j)
+			continue
+		}
+
+		// Unique true seedKey is locked by KeyTag: AES-GCM result is deterministic across all honest subsets.
+		plaintext, err := openVerifiableSeedKeyGCM(env.CommitteeID, txCtx, env.KeyTag, nonce, ciphertext, seedKey)
+		if err != nil {
+			return nil, rejected, fmt.Errorf("%w: %v", ErrCiphertextAuthFailed, err)
+		}
 		return plaintext, rejected, nil
 	}
 
-	if hadThreshold {
-		return nil, rejected, fmt.Errorf("%w: %v", ErrCiphertextAuthFailed, lastErr)
-	}
 	return nil, rejected, fmt.Errorf("decryption failed across all repetitions: %v", lastErr)
 }
 
