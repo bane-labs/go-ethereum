@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -187,8 +188,11 @@ func (m *message) DecodeRLP(s *rlp.Stream) error {
 	if err := s.Decode(&em); err != nil {
 		return err
 	}
+	if em.BlockIndex > math.MaxUint32 {
+		return fmt.Errorf("block index out of uint32 range: %d", em.BlockIndex)
+	}
 	m.Type, m.BlockIndex, m.ValidatorIndex, m.ViewNumber = em.Type, em.BlockIndex, em.ValidatorIndex, em.ViewNumber
-	h := big.NewInt(int64(m.BlockIndex))
+	h := new(big.Int).SetUint64(m.BlockIndex)
 	switch m.Type {
 	case changeViewType:
 		m.msgPayload = &changeView{

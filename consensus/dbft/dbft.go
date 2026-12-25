@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"math/big"
 	"os"
 	"sync"
@@ -99,6 +100,9 @@ const (
 	// commitWitnessCacheSize bounds the in-memory LRU cache of recent ExtraV3
 	// off-header Commit witnesses.
 	commitWitnessCacheSize = 64
+	// maxFutureConsensusBlocks caps how far ahead of current head a dBFT payload
+	// may be accepted into the future-message cache.
+	maxFutureConsensusBlocks = uint64(16)
 )
 
 // Various error messages to mark blocks invalid. These should be private to
@@ -3154,6 +3158,9 @@ func payloadFromMessage(ep *dbftproto.Message, getBlockExtraVersion func(*big.In
 
 func (c *DBFT) validatePayload(p *Payload) error {
 	h := c.chain.CurrentBlock().Number.Uint64()
+	if p.message.BlockIndex == 0 || p.message.BlockIndex > math.MaxUint32 || p.message.BlockIndex > h+maxFutureConsensusBlocks {
+		return fmt.Errorf("message block index %d out of allowed range (head %d)", p.message.BlockIndex, h)
+	}
 	validators, err := c.backend.GetValidatorsSortedByBlockNumber(h)
 	if err != nil {
 		return fmt.Errorf("failed to get next block validators: %w", err)
