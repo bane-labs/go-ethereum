@@ -171,6 +171,8 @@ func (t messageType) String() string {
 		return "PrepareRequest"
 	case prepareResponseType:
 		return "PrepareResponse"
+	case preCommitType:
+		return "PreCommit"
 	case commitType:
 		return "Commit"
 	case recoveryRequestType:
@@ -195,6 +197,9 @@ func (m *message) DecodeRLP(s *rlp.Stream) error {
 	h := new(big.Int).SetUint64(m.BlockIndex)
 	switch m.Type {
 	case changeViewType:
+		if m.ViewNumber == math.MaxUint8 {
+			return fmt.Errorf("changeView view number overflow: %d", m.ViewNumber)
+		}
 		m.msgPayload = &changeView{
 			// newViewNumber is not marshaled
 			newViewNumber: m.ViewNumber + 1,
@@ -207,7 +212,7 @@ func (m *message) DecodeRLP(s *rlp.Stream) error {
 		m.msgPayload = new(preCommit)
 	case commitType:
 		m.msgPayload = &commit{
-			version: m.getBlockExtraVersion(big.NewInt(int64(m.BlockIndex))),
+			version: m.getBlockExtraVersion(h),
 		}
 	case recoveryRequestType:
 		m.msgPayload = new(recoveryRequest)

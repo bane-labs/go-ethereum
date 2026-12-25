@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -182,7 +183,7 @@ func (m *recoveryMessage) GetChangeViews(p dbft.ConsensusPayload[common.Hash, *t
 	ps := make([]dbft.ConsensusPayload[common.Hash, *types.Transaction], 0, len(m.ChangeViewPayloads))
 
 	for _, cv := range m.ChangeViewPayloads {
-		if cv == nil || int(cv.ValidatorIndex) >= len(validators) {
+		if cv == nil || int(cv.ValidatorIndex) >= len(validators) || cv.OriginalViewNumber == math.MaxUint8 {
 			continue
 		}
 		c := fromPayload(changeViewType, p.(*Payload), &changeView{

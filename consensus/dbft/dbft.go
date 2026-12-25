@@ -339,11 +339,17 @@ func New(chainCfg *params.ChainConfig, db ethdb.Database) (*DBFT, error) {
 		dkgEnablingHeight:     -1,
 		antiMEVEnablingHeight: -1,
 	}
+	if cfg.DBFTConfig == nil {
+		return nil, errors.New("missing dBFT consensus configuration")
+	}
 	if cfg.SecondsPerBlock == 0 {
 		return nil, errors.New("zero-period dBFT chain is not supported")
 	}
 	if cfg.Coinbase == (common.Address{}) {
 		return nil, errors.New("empty dBFT Coinbase is not allowed, need to specify mining rewards receiver")
+	}
+	if len(cfg.StandByValidators) == 0 {
+		return nil, errors.New("empty StandByValidators in dBFT config")
 	}
 	// Set any missing consensus parameters to their defaults
 	bftCfg := *cfg.DBFTConfig
