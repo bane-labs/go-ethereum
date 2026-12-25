@@ -1565,7 +1565,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 				fallbackToPreBlockTx(i, true, sender, nil, errDecryptedDecoding)
 				continue
 			}
-			if err = c.validateDecryptedTx(parent, decryptedTx, pre.transactions[i], preReceipts[i]); err != nil {
+			if err = c.validateDecryptedTx(pre.header, decryptedTx, pre.transactions[i], preReceipts[i]); err != nil {
 				fallbackToPreBlockTx(i, true, sender, decryptedTx, err)
 				continue
 			}
@@ -1662,9 +1662,16 @@ func (c *DBFT) validateDecryptedTx(head *types.Header, decryptedTx *types.Transa
 		return errDecryptedNonceMismatch
 	}
 
-	// Ensure the gasprice is high enough to replace the envelope transaction
-	baseFee := uint256.MustFromBig(head.BaseFee)
-	if decryptedTx.EffectiveGasTipCmp(envelope, baseFee) < 0 {
+	// Ensure the gasprice covers the block's baseFee and is high enough to replace the envelope transaction.
+	if head.BaseFee != nil {
+		if decryptedTx.GasFeeCapIntCmp(head.BaseFee) < 0 {
+			return errDecryptedUnderpriced
+		}
+		baseFee := uint256.MustFromBig(head.BaseFee)
+		if decryptedTx.EffectiveGasTipCmp(envelope, baseFee) < 0 {
+			return errDecryptedUnderpriced
+		}
+	} else if decryptedTx.EffectiveGasTipCmp(envelope, nil) < 0 {
 		return errDecryptedUnderpriced
 	}
 
