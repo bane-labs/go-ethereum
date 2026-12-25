@@ -351,6 +351,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	legacyPool := legacypool.New(config.TxPool, eth.blockchain)
 	if chainConfig.DBFT != nil {
 		legacyPool.SetPQEnvelopeValidator(eth.validatePQEnvelopeTx)
+		legacyPool.SetPQSidecarChecker(eth.hasPQSidecar)
 	}
 
 	if config.BlobPool.Datadir != "" {

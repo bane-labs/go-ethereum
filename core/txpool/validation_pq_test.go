@@ -62,6 +62,28 @@ func TestValidateTransactionWithState_PQEnvelopeHook(t *testing.T) {
 		}
 	}
 
+	// Fail closed when KeyManagementV2.roundNumber (slot 0) is 0.
+	err = ValidateTransactionWithState(tx, signer, baseOpts(func(*types.Transaction, common.Address) error {
+		t.Fatal("validator must not be called when roundNumber == 0")
+		return nil
+	}))
+	if !errors.Is(err, antimev.ErrPQEpochRotation) {
+		t.Fatalf("round 0 expected ErrPQEpochRotation, got %v", err)
+	}
+
+	// Mismatched epoch must be rejected before calling validator.
+	statedb.SetState(systemcontracts.KeyManagementProxyHash, common.Hash{}, common.BigToHash(big.NewInt(2)))
+	err = ValidateTransactionWithState(tx, signer, baseOpts(func(*types.Transaction, common.Address) error {
+		t.Fatal("validator must not be called on mismatched epoch")
+		return nil
+	}))
+	if !errors.Is(err, antimev.ErrPQEpochRotation) {
+		t.Fatalf("epoch mismatch expected ErrPQEpochRotation, got %v", err)
+	}
+
+	// Set KeyManagementV2.roundNumber (slot 0) = 1 matching tx epoch.
+	statedb.SetState(systemcontracts.KeyManagementProxyHash, common.Hash{}, common.BigToHash(big.NewInt(1)))
+
 	// Missing sidecar must be rejected.
 	err = ValidateTransactionWithState(tx, signer, baseOpts(func(*types.Transaction, common.Address) error {
 		return antimev.ErrPQSidecarNotFound

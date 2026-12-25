@@ -307,6 +307,16 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 		var envelopeFee = opts.State.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetEnvelopeFeeStateHash()).Big()
 		minGasTipCap.Add(minGasTipCap, envelopeFee)
 		if antimev.IsEnvelopeV2(tx) && opts.ValidatePQEnvelope != nil {
+			hdr, err := antimev.DecodeEnvelopeV2(tx)
+			if err != nil {
+				return err
+			}
+			// Enforce current-round PQ epoch via O(1) slot-0 read on opts.State
+			// (fail-closed when round == 0; avoids EVM DoCall under pool lock).
+			roundBig := opts.State.GetState(systemcontracts.KeyManagementProxyHash, common.Hash{}).Big()
+			if roundBig.Sign() <= 0 || hdr.Epoch != uint32(roundBig.Uint64()) {
+				return antimev.ErrPQEpochRotation
+			}
 			if err := opts.ValidatePQEnvelope(tx, from); err != nil {
 				return err
 			}

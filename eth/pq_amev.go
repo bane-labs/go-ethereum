@@ -259,30 +259,22 @@ func (b *EthAPIBackend) UploadPQEnvelope(ctx context.Context, args antimev.Uploa
 	return verifiedHash, nil
 }
 
-// validatePQEnvelopeTx is installed on LegacyPool to intercept invalid or
-// unbacked V2 PQ Envelope transactions before they enter the mempool.
+// validatePQEnvelopeTx is installed on LegacyPool to intercept unbacked V2 PQ
+// Envelope transactions before they enter the mempool. Epoch enforcement is
+// performed O(1) against opts.State in txpool.ValidateTransactionWithState
+// so no StateAt or EVM DoCall executes under LegacyPool.mu.
 func (eth *Ethereum) validatePQEnvelopeTx(tx *types.Transaction, from common.Address) error {
 	head := eth.blockchain.CurrentHeader()
 	if head == nil || !eth.blockchain.Config().IsNeoXPQAMEV(head.Number) {
 		return errPQAMEVNotActive
 	}
-	hdr, err := antimev.DecodeEnvelopeV2(tx)
-	if err != nil {
-		return err
-	}
-	envCtx := hdr.Context(from, tx.Nonce())
-
-	// Enforce current-round PQ epoch: only envelopes targeting currentRound are
-	// decrypted by dBFT; reject stale (< currentRound) or premature (> currentRound) epochs.
-	if eth.APIBackend != nil {
-		if currentRound, err := eth.APIBackend.getPQRound(context.Background()); err == nil && currentRound > 0 {
-			if envCtx.Epoch != currentRound {
-				return antimev.ErrPQEpochRotation
-			}
-		}
-	}
-
 	return eth.hasValidPQSidecarForTx(tx, from)
+}
+
+// hasPQSidecar performs a read-only O(1) presence check (without refreshing LRU)
+// for LegacyPool eviction of expired/evicted V2 PQ envelopes.
+func (eth *Ethereum) hasPQSidecar(hash common.Hash) bool {
+	return eth.beacon != nil && eth.beacon.HasPQSidecar(hash)
 }
 
 // hasValidPQSidecarForTx performs a fast O(1) in-memory check that a V2 PQ
