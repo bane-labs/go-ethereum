@@ -1918,6 +1918,7 @@ func (c *DBFT) WithZKFiles(r1cs1, r1cs2, r1cs7, pk1, pk2, pk7 string) error {
 			}
 		}
 	}
+	c.lock.Lock()
 	c.zkFiles = &zkFiles{
 		oneMsgR1CSPath:         r1cs1,
 		twoMsgR1CSPath:         r1cs2,
@@ -1926,6 +1927,7 @@ func (c *DBFT) WithZKFiles(r1cs1, r1cs2, r1cs7, pk1, pk2, pk7 string) error {
 		twoMsgProvingKeyPath:   pk2,
 		sevenMsgProvingKeyPath: pk7,
 	}
+	c.lock.Unlock()
 	return nil
 }
 
