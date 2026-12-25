@@ -1978,12 +1978,16 @@ func (c *DBFT) postBlock(h *types.Header, state *state.StateDB) {
 				"error", err)
 		}
 
-		// handle DKG / PQ key sync
+		// handle DKG / PQ key sync with a copied state so contract calls do not mutate staticPool's state.
 		if c.shouldRunDKG(h) {
 			c.lock.RLock()
 			ks := c.amevKeystore
 			c.lock.RUnlock()
-			err := c.handleDKG(c.dkgSnapshot, ks, h, state, false)
+			dkgState := state
+			if dkgState != nil {
+				dkgState = dkgState.Copy()
+			}
+			err := c.handleDKG(c.dkgSnapshot, ks, h, dkgState, false)
 			if err != nil {
 				log.Error("handleDKG error", "height", num, "err", err)
 			}
