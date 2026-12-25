@@ -227,7 +227,7 @@ func (c *DBFT) handleDKG(snapshot *snapshot, keystore *antimev.KeyStore, h *type
 	keystoreRound := keystore.Round()
 	// If keystore has a round of future, then return an error.
 	if keystoreRound > int(snapshot.Round)-1 {
-		log.Crit("invalid antimev keystore round index", "expect", snapshot.Round-1, "get", keystoreRound)
+		return fmt.Errorf("invalid antimev keystore round index: expect <= %d, got %d", snapshot.Round-1, keystoreRound)
 	}
 	// If this round failed but keystore is still in a sharing state.
 	if keystoreRound == int(snapshot.Round)-1 && currentHeight < shareStartHeight && keystore.IsSharing() {
@@ -465,7 +465,8 @@ executeLoop:
 					pvss := task.Params[1].([]byte)
 					pubs := task.Params[2].([]*ecies.PublicKey)
 					if len(ss) != len(pubs) {
-						panic(fmt.Errorf("%s task array mismatch: secrets %d, keys %d", task.Method, len(ss), len(pubs)))
+						log.Error("DKG task array mismatch", "method", task.Method, "secrets", len(ss), "keys", len(pubs))
+						continue
 					}
 					// Convert types.
 					fis := make([]*fr.Element, len(ss))
@@ -502,7 +503,8 @@ executeLoop:
 					case 1:
 						// The circuit setup is limited for proofs of 7-message tasks, so disable zk for a privnet in different sizes.
 						if len(fis) != 7 {
-							panic(fmt.Errorf("invalid number of %s message inputs: expect 7, get %d", task.Method, len(fis)))
+							log.Error("Invalid number of DKG message inputs", "method", task.Method, "expect", 7, "got", len(fis))
+							continue
 						}
 						if zkFiles == nil {
 							log.Error("ZK files not configured for DKG proving", "method", task.Method)
@@ -558,7 +560,8 @@ executeLoop:
 					ss := task.Params[1].([]*big.Int)
 					pubs := task.Params[2].([]*ecies.PublicKey)
 					if len(ss) != len(pubs) || len(ss) != len(indexes) {
-						panic(fmt.Errorf("%s task array mismatch: indexes %d, secrets %d, keys %d", task.Method, len(indexes), len(ss), len(pubs)))
+						log.Error("DKG task array mismatch", "method", task.Method, "indexes", len(indexes), "secrets", len(ss), "keys", len(pubs))
+						continue
 					}
 					// Convert types.
 					fis := make([]*fr.Element, len(ss))
@@ -632,7 +635,8 @@ executeLoop:
 							}
 						default:
 							// The circuit setup is limited for proofs of 1-or-2-message tasks, other cases shouldn't happen.
-							panic(fmt.Errorf("invalid number of %s message inputs: expect 1 or 2, get %d", task.Method, len(fis)))
+							log.Error("Invalid number of DKG recover message inputs", "method", task.Method, "got", len(fis))
+							continue
 						}
 						proof, _, err := zkdkg.ProveMultipleKeyShareEncryption(r1cs, provingKey, sender, pubs, rs, fisInts, encryptedFis, nonces)
 						if err != nil {
@@ -666,7 +670,8 @@ executeLoop:
 					// Add the transation to retry list.
 					watchList = append(watchList, task)
 				default:
-					panic(fmt.Errorf("unknown DKG method to prove: %s", task.Method))
+					log.Error("Unknown DKG method to prove", "method", task.Method)
+					continue
 				}
 			}
 			// Release the cache when the task list is fully handled.

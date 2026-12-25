@@ -240,7 +240,10 @@ type DBFT struct {
 	scope        event.SubscriptionScope // Subscription scope for dBFT events
 
 	dbft             *dbft.DBFT[common.Hash, *types.Transaction]
+	lifecycleMu      sync.Mutex
 	dbftStarted      atomic.Bool
+	closed           atomic.Bool
+	closeOnce        sync.Once
 	status           atomic.Pointer[dbftproto.NodeInfo]
 	eventLoopRunning atomic.Bool
 	wg               sync.WaitGroup
@@ -2157,6 +2160,9 @@ func (c *DBFT) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 	if len(header.Extra) < expectedHashableExtraLen {
 		return fmt.Errorf("invalid extra hashable len: expected %d, got %d", expectedHashableExtraLen, len(header.Extra))
 	}
+	if !isSealed && !isV3Extra && len(header.Extra) != expectedHashableExtraLen {
+		return fmt.Errorf("invalid unsealed extra len: expected %d, got %d", expectedHashableExtraLen, len(header.Extra))
+	}
 	if isV3Extra {
 		if ss := extra.SignatureScheme(); ss != dbftutil.ExtraV3ECDSAScheme {
 			return fmt.Errorf("%w: expected %d, got %d", dbftutil.ErrUnexpectedBlockSignatureScheme, dbftutil.ExtraV3ECDSAScheme, ss)
@@ -2710,98 +2716,100 @@ func (c *DBFT) Authorize(signer common.Address, signFn SignerFn, amevKeystore *a
 // Start initializes last block cache, fetches fresh proposal from miner, starts
 // DBFT engine event loop and starts dBFT consensus process.
 func (c *DBFT) Start(chain ChainHeaderReader, inserter ChainInsertFn, fs FSWriter) {
-	c.wg.Add(1)
-	if c.dbftStarted.CompareAndSwap(false, true) {
-		defer c.wg.Done()
-
-		c.chain = chain
-		c.blockQueue.fs = fs
-		c.blockQueue.SetChain(chain, inserter)
-		c.staticPool = newStaticPool(c.chain)
-
-		// Start DKG task dispatcher prior to sealing proposal awaiting since new
-		// block may be discovered during awaiting which may lead to DKG-related
-		// transactions submission.
-		c.wg.Add(2)
-		go func() {
-			defer c.wg.Done()
-			c.dkgTaskExecutor()
-		}()
-		go func() {
-			defer c.wg.Done()
-			c.dkgTaskWatcher()
-		}()
-
-		// Current head of the header chain may be above the block chain, and
-		// dBFT must always be based on the latest state data (i.e. blocks), thus,
-		// retrieve current chain header to initialize context and wait until chain
-		// will recover and process blocks up to the known and most fresh header.
-		currHeader := chain.CurrentHeader()
-		c.lastIndex = currHeader.Number.Uint64()
-		c.lastTimestamp = currHeader.Time
-		c.lastBlockHash = currHeader.Hash()
-		c.lastBlockSealHash, _ = honestSealHash(currHeader) // no error is expected, currHeader is verified.
-		c.lastBlockExtra = currHeader.Extra
-
-		// Before consensus start we should wait for initial sealing proposal to be
-		// initialised by miner. Start consensus once we have new sealing work in Seal.
-		err := c.waitForNewSealingProposal(c.lastIndex+1, false)
-		if err != nil {
-			if errors.Is(err, errShutdown) {
-				return
-			}
-			log.Crit("Failed to fetch latest sealing proposal",
-				"index", c.lastIndex+1,
-				"err", err.Error())
-		}
-
-		// Manually initialize static pool and DKG snapshot in case if waitForNewSealingProposal didn't call
-		// postBlock callback. We're sure that state of the latest block is available by this moment,
-		// miner guarantees that. We can't do it earlier because blocks chain may be out of sync compared to headers
-		// chain, ref. 3721f549.
-		if c.lastIndex == currHeader.Number.Uint64() {
-			err := c.initStaticPool(currHeader, nil)
-			if err != nil {
-				log.Crit("failed to initialize static pool",
-					"height", c.lastIndex,
-					"hash", c.lastBlockHash,
-					"error", err)
-			}
-			if c.shouldRunDKG(currHeader) {
-				c.lock.RLock()
-				ks := c.amevKeystore
-				c.lock.RUnlock()
-				err := c.handleDKG(c.dkgSnapshot, ks, currHeader, nil, false)
-				if err != nil {
-					log.Error("Failed to initialize DKG snapshot",
-						"height", currHeader.Number.Uint64(),
-						"err", err.Error())
-				}
-			}
-		}
-
-		// Subscribe for minted blocks and beacon events right before eventLoop starts.
-		c.chainHeadSub = c.chain.SubscribeChainHeadEvent(c.chainHeadEvents)
-		if c.beacon != nil {
-			c.blobSub = c.beacon.SubscribeBlobEvents(c.blobEvents)
-			c.pqSidecarSub = c.beacon.SubscribePQSidecarEvents(c.pqSidecarEvents)
-			c.syncingSub = c.beacon.SubscribeSyncingEvents(c.syncingEvents)
-		}
-
-		log.Info("Starting dBFT engine",
-			"last height", c.lastIndex,
-			"last timestamp", c.lastTimestamp)
-		c.dbft.Start(c.lastTimestamp * NsInS)
-		c.updateStatus()
-
-		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			c.eventLoop()
-		}()
-	} else {
-		c.wg.Done()
+	c.lifecycleMu.Lock()
+	if c.closed.Load() || !c.dbftStarted.CompareAndSwap(false, true) {
+		c.lifecycleMu.Unlock()
+		return
 	}
+	c.wg.Add(1)
+	c.lifecycleMu.Unlock()
+	defer c.wg.Done()
+
+	c.chain = chain
+	c.blockQueue.fs = fs
+	c.blockQueue.SetChain(chain, inserter)
+	c.staticPool = newStaticPool(c.chain)
+
+	// Start DKG task dispatcher prior to sealing proposal awaiting since new
+	// block may be discovered during awaiting which may lead to DKG-related
+	// transactions submission.
+	c.wg.Add(2)
+	go func() {
+		defer c.wg.Done()
+		c.dkgTaskExecutor()
+	}()
+	go func() {
+		defer c.wg.Done()
+		c.dkgTaskWatcher()
+	}()
+
+	// Current head of the header chain may be above the block chain, and
+	// dBFT must always be based on the latest state data (i.e. blocks), thus,
+	// retrieve current chain header to initialize context and wait until chain
+	// will recover and process blocks up to the known and most fresh header.
+	currHeader := chain.CurrentHeader()
+	c.lastIndex = currHeader.Number.Uint64()
+	c.lastTimestamp = currHeader.Time
+	c.lastBlockHash = currHeader.Hash()
+	c.lastBlockSealHash, _ = honestSealHash(currHeader) // no error is expected, currHeader is verified.
+	c.lastBlockExtra = currHeader.Extra
+
+	// Before consensus start we should wait for initial sealing proposal to be
+	// initialised by miner. Start consensus once we have new sealing work in Seal.
+	err := c.waitForNewSealingProposal(c.lastIndex+1, false)
+	if err != nil {
+		if errors.Is(err, errShutdown) {
+			return
+		}
+		log.Crit("Failed to fetch latest sealing proposal",
+			"index", c.lastIndex+1,
+			"err", err.Error())
+	}
+
+	// Manually initialize static pool and DKG snapshot in case if waitForNewSealingProposal didn't call
+	// postBlock callback. We're sure that state of the latest block is available by this moment,
+	// miner guarantees that. We can't do it earlier because blocks chain may be out of sync compared to headers
+	// chain, ref. 3721f549.
+	if c.lastIndex == currHeader.Number.Uint64() {
+		err := c.initStaticPool(currHeader, nil)
+		if err != nil {
+			log.Crit("failed to initialize static pool",
+				"height", c.lastIndex,
+				"hash", c.lastBlockHash,
+				"error", err)
+		}
+		if c.shouldRunDKG(currHeader) {
+			c.lock.RLock()
+			ks := c.amevKeystore
+			c.lock.RUnlock()
+			err := c.handleDKG(c.dkgSnapshot, ks, currHeader, nil, false)
+			if err != nil {
+				log.Error("Failed to initialize DKG snapshot",
+					"height", currHeader.Number.Uint64(),
+					"err", err.Error())
+			}
+		}
+	}
+
+	// Subscribe for minted blocks and beacon events right before eventLoop starts.
+	c.chainHeadSub = c.chain.SubscribeChainHeadEvent(c.chainHeadEvents)
+	if c.beacon != nil {
+		c.blobSub = c.beacon.SubscribeBlobEvents(c.blobEvents)
+		c.pqSidecarSub = c.beacon.SubscribePQSidecarEvents(c.pqSidecarEvents)
+		c.syncingSub = c.beacon.SubscribeSyncingEvents(c.syncingEvents)
+	}
+
+	log.Info("Starting dBFT engine",
+		"last height", c.lastIndex,
+		"last timestamp", c.lastTimestamp)
+	c.dbft.Start(c.lastTimestamp * NsInS)
+	c.updateStatus()
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.eventLoop()
+	}()
 }
 
 // Seal implements consensus.Engine, attempting to create a sealed block using
@@ -2853,6 +2861,9 @@ func (c *DBFT) waitForNewSealingProposal(desiredHeight uint64, updateContext boo
 			"dBFT latest block index", c.lastIndex,
 			"sealing proposal index", b.NumberU64())
 		ltstHeader := c.chain.GetHeaderByNumber(b.NumberU64() - 1)
+		if ltstHeader == nil {
+			return fmt.Errorf("failed to get parent header at height %d for sealing proposal", b.NumberU64()-1)
+		}
 		c.postBlock(ltstHeader, nil)
 	}
 
@@ -3025,8 +3036,9 @@ events:
 		case ev := <-c.syncingEvents:
 			switch ev {
 			case false:
-				latest := c.chain.CurrentHeader()
-				c.handleChainBlock(latest, false)
+				if latest := c.chain.CurrentBlock(); latest != nil {
+					c.handleChainBlock(latest, false)
+				}
 			default:
 			}
 		}
@@ -3474,16 +3486,22 @@ func EncodeSigHeader(w io.Writer, header *types.Header) {
 
 // Close implements consensus.Engine.
 func (c *DBFT) Close() error {
-	if c.dbftStarted.CompareAndSwap(true, false) {
-		log.Info("Shutting down dBFT engine")
-		close(c.quit)
-		c.wg.Wait()
-		c.status.Store(nil)
-		close(c.dkgTaskExecutorCh)
-		close(c.dkgTaskWatcherCh)
-		c.scope.Close()
-	}
-	log.Info("dBFT engine stopped")
+	c.closeOnce.Do(func() {
+		c.lifecycleMu.Lock()
+		c.closed.Store(true)
+		started := c.dbftStarted.CompareAndSwap(true, false)
+		c.lifecycleMu.Unlock()
+		if started {
+			log.Info("Shutting down dBFT engine")
+			close(c.quit)
+			c.wg.Wait()
+			c.status.Store(nil)
+			close(c.dkgTaskExecutorCh)
+			close(c.dkgTaskWatcherCh)
+			c.scope.Close()
+		}
+		log.Info("dBFT engine stopped")
+	})
 	return nil
 }
 

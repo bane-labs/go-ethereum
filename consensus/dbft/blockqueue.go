@@ -43,14 +43,14 @@ func (bq *blockQueue) PutBlock(b *types.Block) error {
 		return nil
 	}
 
+	if err := bq.insertChain(b); err != nil {
+		return err
+	}
+
 	if bq.fs != nil {
 		if err := bq.fs.CommitSealBlockHash(b); err != nil {
 			log.Warn("Failed to commit seal block hash into filesystem", "number", b.NumberU64(), "hash", hash, "err", err)
 		}
-	}
-
-	if err := bq.insertChain(b); err != nil {
-		return err
 	}
 
 	// Broadcast the block and announce chain insertion event
