@@ -1483,7 +1483,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 			j                    int
 			txx                  = make([]*types.Transaction, 0)
 			blobGasUsed          uint64
-			envelopes            = make([]*antimev.EnvelopeInfo, envCount)
+			envelopes            = make([]*antimev.EnvelopeInfo, 0, envCount)
 			signer               = types.MakeSigner(c.chain.Config(), pre.header.Number, pre.header.Time)
 			skipAccounts         = make(map[common.Address]bool) // Record accounts have failed transactions in reconstruction.
 			fallbackToPreBlockTx = func(i int, isEnvelope bool, sender common.Address, decrypted *types.Transaction, err error) {
@@ -1493,11 +1493,11 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 						panic("bug: no error is given to fallback an Envelope")
 					}
 					errStr := err.Error()
-					envelopes[j] = &antimev.EnvelopeInfo{
+					envelopes = append(envelopes, &antimev.EnvelopeInfo{
 						Envelope:  pre.transactions[i],
 						Decrypted: decrypted,
 						Err:       &errStr,
-					}
+					})
 					j++
 				}
 				// Use original Envelope or non-envelope transaction as-is.
@@ -1600,11 +1600,11 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 				fallbackToPreBlockTx(i, true, sender, decryptedTx, errDecryptedRejectedByEVM)
 				continue
 			} else {
-				envelopes[j] = &antimev.EnvelopeInfo{
+				envelopes = append(envelopes, &antimev.EnvelopeInfo{
 					Envelope:  pre.transactions[i],
 					Decrypted: decryptedTx,
 					Err:       nil,
-				}
+				})
 				txx = append(txx, decryptedTx)
 				receipts = append(receipts, receipt)
 				allLogs = append(allLogs, receipt.Logs...)
@@ -1633,7 +1633,9 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		pre.finalReceipts = receipts
 		pre.finalGASUsed = gasPool.Used()
 		pre.finalBal = blockAccessList.ToEncodingObj()
-		c.envelopeFeed.Send(envelopes)
+		if len(envelopes) > 0 {
+			c.envelopeFeed.Send(envelopes)
+		}
 	}
 	return nil
 }
