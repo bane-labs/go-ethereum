@@ -334,14 +334,21 @@ contract Governance is IGovernance, ReentrancyGuard, GovProxyUpgradeable {
 
         uint length = standByValidators.length;
         uint foundIdx = length;
+        bool syncPending = pendingConsensus.length == length;
         for (uint i = 0; i < length; i++) {
             address val = standByValidators[i];
             if (val == newValidator) revert Errors.StandByValidatorExists();
             if (val == oldValidator) foundIdx = i;
+            if (syncPending && pendingConsensus[i] != val) {
+                syncPending = false;
+            }
         }
         if (foundIdx == length) revert Errors.StandByValidatorNotFound();
 
         standByValidators[foundIdx] = newValidator;
+        if (syncPending) {
+            pendingConsensus[foundIdx] = newValidator;
+        }
         emit ReplaceStandByValidator(oldValidator, newValidator);
     }
 
