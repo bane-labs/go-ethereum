@@ -20,7 +20,10 @@ import (
 	"github.com/nspcc-dev/dbft"
 )
 
-const pqKemRegRetryBlocks = 20
+const (
+	pqKemRegRetryBlocks        = 20
+	maxPQCommitteeCacheEntries = 16
+)
 
 // envelopeDataV2 holds decoded post-quantum V2 Envelope metadata (0xfffffffe)
 // together with its verified PQSidecarEntry and bound EnvelopeContext.
@@ -122,6 +125,17 @@ func (c *DBFT) getPQCommittee(round uint32, st *state.StateDB, header *types.Hea
 		c.pqCommitteeCache = make(map[uint32]*pqtpke.CommitteePublicKey)
 	}
 	c.pqCommitteeCache[round] = comm
+	for len(c.pqCommitteeCache) > maxPQCommitteeCacheEntries {
+		var oldest uint32
+		first := true
+		for r := range c.pqCommitteeCache {
+			if first || r < oldest {
+				oldest = r
+				first = false
+			}
+		}
+		delete(c.pqCommitteeCache, oldest)
+	}
 	c.pqCommitteeMu.Unlock()
 	return comm
 }
