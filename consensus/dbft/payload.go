@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -170,6 +171,8 @@ func (t messageType) String() string {
 		return "PrepareRequest"
 	case prepareResponseType:
 		return "PrepareResponse"
+	case preCommitType:
+		return "PreCommit"
 	case commitType:
 		return "Commit"
 	case recoveryRequestType:
@@ -187,10 +190,16 @@ func (m *message) DecodeRLP(s *rlp.Stream) error {
 	if err := s.Decode(&em); err != nil {
 		return err
 	}
+	if em.BlockIndex > math.MaxUint32 {
+		return fmt.Errorf("block index out of uint32 range: %d", em.BlockIndex)
+	}
 	m.Type, m.BlockIndex, m.ValidatorIndex, m.ViewNumber = em.Type, em.BlockIndex, em.ValidatorIndex, em.ViewNumber
-	h := big.NewInt(int64(m.BlockIndex))
+	h := new(big.Int).SetUint64(m.BlockIndex)
 	switch m.Type {
 	case changeViewType:
+		if m.ViewNumber == math.MaxUint8 {
+			return fmt.Errorf("changeView view number overflow: %d", m.ViewNumber)
+		}
 		m.msgPayload = &changeView{
 			// newViewNumber is not marshaled
 			newViewNumber: m.ViewNumber + 1,
@@ -203,7 +212,7 @@ func (m *message) DecodeRLP(s *rlp.Stream) error {
 		m.msgPayload = new(preCommit)
 	case commitType:
 		m.msgPayload = &commit{
-			version: m.getBlockExtraVersion(big.NewInt(int64(m.BlockIndex))),
+			version: m.getBlockExtraVersion(h),
 		}
 	case recoveryRequestType:
 		m.msgPayload = new(recoveryRequest)

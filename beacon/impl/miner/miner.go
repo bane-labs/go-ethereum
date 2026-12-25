@@ -143,8 +143,11 @@ func (miner *Miner) NotifyBlobs(bundle *engine.BlobsBundle) {
 	if miner.blobFilter != nil {
 		hashes = miner.blobFilter(hashes)
 	}
-	miner.blobFeed.Send(hashes)
+	if len(hashes) == 0 {
+		return
+	}
 	miner.worker.cacheBlobs(hashes, bundle)
+	miner.blobFeed.Send(hashes)
 }
 
 // HasPQSidecar reports whether a single PQ envelope sidecar hash is cached.
@@ -230,6 +233,11 @@ func (miner *Miner) NotifyPQSidecars(entries []*antimev.PQSidecarEntry) []common
 // RemovePQSidecars evicts confirmed PQ sidecar entries to release per-account quota.
 func (miner *Miner) RemovePQSidecars(hashes []common.Hash) {
 	miner.pqSidecarPool.RemoveBatch(hashes)
+}
+
+// PinPQSidecars pins active proposal PQ sidecar hashes against TTL/LRU eviction.
+func (miner *Miner) PinPQSidecars(hashes []common.Hash) {
+	miner.pqSidecarPool.SetPinned(hashes)
 }
 
 // update keeps track of the downloader events. Please be aware that this is a one shot type of update loop.

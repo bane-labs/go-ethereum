@@ -290,6 +290,11 @@ func (b *Beacon) RemovePQSidecars(hashes []common.Hash) {
 	b.miner.RemovePQSidecars(hashes)
 }
 
+// PinPQSidecars pins active consensus proposal PQ sidecar hashes against eviction.
+func (b *Beacon) PinPQSidecars(hashes []common.Hash) {
+	b.miner.PinPQSidecars(hashes)
+}
+
 // SubscribePQSidecarEvents subscribes to PQ sidecar availability events from the miner.
 func (b *Beacon) SubscribePQSidecarEvents(ch chan<- []common.Hash) event.Subscription {
 	return b.miner.SubscribePQSidecarEvents(ch)

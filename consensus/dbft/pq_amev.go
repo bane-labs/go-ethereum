@@ -20,7 +20,10 @@ import (
 	"github.com/nspcc-dev/dbft"
 )
 
-const pqKemRegRetryBlocks = 20
+const (
+	pqKemRegRetryBlocks        = 20
+	maxPQCommitteeCacheEntries = 16
+)
 
 // envelopeDataV2 holds decoded post-quantum V2 Envelope metadata (0xfffffffe)
 // together with its verified PQSidecarEntry and bound EnvelopeContext.
@@ -122,6 +125,17 @@ func (c *DBFT) getPQCommittee(round uint32, st *state.StateDB, header *types.Hea
 		c.pqCommitteeCache = make(map[uint32]*pqtpke.CommitteePublicKey)
 	}
 	c.pqCommitteeCache[round] = comm
+	for len(c.pqCommitteeCache) > maxPQCommitteeCacheEntries {
+		var oldest uint32
+		first := true
+		for r := range c.pqCommitteeCache {
+			if first || r < oldest {
+				oldest = r
+				first = false
+			}
+		}
+		delete(c.pqCommitteeCache, oldest)
+	}
 	c.pqCommitteeMu.Unlock()
 	return comm
 }
@@ -183,7 +197,7 @@ func (c *DBFT) maybeRegisterPQKemKey(pqKS *antimev.PQKeyStore, h *types.Header, 
 	}
 	height := h.Number.Uint64()
 	lastAttempt := c.pqKemRegLastBlock.Load()
-	if lastAttempt > 0 && height < lastAttempt+pqKemRegRetryBlocks {
+	if lastAttempt > 0 && height < (lastAttempt-1)+pqKemRegRetryBlocks {
 		return
 	}
 	localPK, err := pqKS.PQKemPubKey()
@@ -198,13 +212,20 @@ func (c *DBFT) maybeRegisterPQKemKey(pqKS *antimev.PQKeyStore, h *types.Header, 
 	if bytes.Equal(onChainPK, localPK) {
 		return
 	}
-	c.pqKemRegLastBlock.Store(height)
-	txHash, err := sendPQKemRegistration(c.txAPI, signer, signer, localPK)
-	if err != nil {
-		log.Warn("Failed to submit PQ KEM key registration", "height", height, "err", err)
-		return
-	}
-	log.Info("Submitted PQ ML-KEM-768 public key registration", "height", height, "signer", signer.Hex(), "txHash", txHash.Hex(), "pkPrefix", hex.EncodeToString(localPK[:8]))
+	c.pqKemRegLastBlock.Store(height + 1)
+	pkCopy := bytes.Clone(localPK)
+	txAPI := c.txAPI
+	go func() {
+		if c.closed.Load() {
+			return
+		}
+		txHash, err := sendPQKemRegistration(txAPI, signer, signer, pkCopy)
+		if err != nil {
+			log.Warn("Failed to submit PQ KEM key registration", "height", height, "err", err)
+			return
+		}
+		log.Info("Submitted PQ ML-KEM-768 public key registration", "height", height, "signer", signer.Hex(), "txHash", txHash.Hex(), "pkPrefix", hex.EncodeToString(pkCopy[:8]))
+	}()
 }
 
 // handlePQKeySync replaces interactive BLS DKG once NeoXPQAMEV is active.
@@ -263,6 +284,14 @@ func (c *DBFT) cleanupConfirmedPQSidecars(hashes []common.Hash) {
 		return
 	}
 	c.pendingCache.RemovePQSidecars(hashes)
+}
+
+// pinActivePQSidecars pins sidecars referenced by the active proposal against TTL/LRU eviction.
+func (c *DBFT) pinActivePQSidecars(txs []*types.Transaction) {
+	if c.pendingCache == nil {
+		return
+	}
+	c.pendingCache.PinPQSidecars(collectPQSidecarHashes(txs))
 }
 
 // pqDecryptPreBlock aggregates 896-byte V2 PQ decryption shares collected in

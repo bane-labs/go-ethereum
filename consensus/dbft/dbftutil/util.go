@@ -169,33 +169,45 @@ func (e Extra) LastCommitSigners(n int) ([]common.Address, [][]byte, error) {
 // ECDSASigners returns ECDSA multisignature signers and signatures from Extra depending
 // on the number of validators.
 func (e Extra) ECDSASigners(n int) ([]common.Address, [][]byte, error) {
-	if e.Version() != ExtraV0 && e.SignatureScheme() != ExtraV1ECDSAScheme {
-		return nil, nil, fmt.Errorf("ECDSA signers can't be recovered for threshold-based block signature scheme")
+	v, err := e.ParseVersion()
+	if err != nil {
+		return nil, nil, err
 	}
 	var buf []byte
-	switch e.Version() {
+	switch v {
 	case ExtraV0:
+		if len(e) < HashableExtraV0Len {
+			return nil, nil, fmt.Errorf("%w: got %d", ErrUnexpectedExtraLen, len(e))
+		}
 		buf = e[HashableExtraV0Len:]
 	case ExtraV1, ExtraV2:
+		if len(e) < HashableExtraV1Len {
+			return nil, nil, fmt.Errorf("%w: got %d", ErrUnexpectedExtraLen, len(e))
+		}
+		if e.SignatureScheme() != ExtraV1ECDSAScheme {
+			return nil, nil, fmt.Errorf("ECDSA signers can't be recovered for threshold-based block signature scheme")
+		}
 		buf = e[HashableExtraV1Len:]
 	default:
-		return nil, nil, fmt.Errorf("%w: %d", ErrUnexpectedExtraVersion, e.Version())
+		return nil, nil, fmt.Errorf("%w: %d", ErrUnexpectedExtraVersion, v)
 	}
 	return ParseECDSAWitness(buf, n)
 }
 
 // ThresholdSigners returns global public key and threshold signature.
 func (e Extra) ThresholdSigners() (*tpke.PublicKey, *tpke.Signature, error) {
-	// Sanity check.
-	if v := e.Version(); v != ExtraV1 && v != ExtraV2 {
+	v, err := e.ParseVersion()
+	if err != nil {
+		return nil, nil, err
+	}
+	if v != ExtraV1 && v != ExtraV2 {
 		return nil, nil, fmt.Errorf("%w: expected %d or %d, got %d", ErrUnexpectedExtraVersion, ExtraV1, ExtraV2, v)
+	}
+	if len(e) != HashableExtraV1Len+tpke.PublicKeyLen+tpke.SignatureLen {
+		return nil, nil, fmt.Errorf("%w: %d", ErrUnexpectedExtraLen, len(e))
 	}
 	if ss := e.SignatureScheme(); ss != ExtraV1ThresholdScheme {
 		return nil, nil, fmt.Errorf("%w: expected %d, got %d", ErrUnexpectedBlockSignatureScheme, ExtraV1ThresholdScheme, ss)
-	}
-
-	if len(e) != HashableExtraV1Len+tpke.PublicKeyLen+tpke.SignatureLen {
-		return nil, nil, fmt.Errorf("%w: %d", ErrUnexpectedExtraLen, len(e))
 	}
 	pubOffset := HashableExtraV1Len
 	// Recover global public key and threshold signature.

@@ -2,6 +2,7 @@ package dbft
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/antimev"
@@ -41,11 +42,13 @@ type PreBlock struct {
 	dkgRound uint32
 
 	// Post-quantum Anti-MEV context (active starting from NeoXPQAMEVBlock).
-	isPQ            bool
-	pqCommitteeCurr *pqtpke.CommitteePublicKey
-	pqLocalNodeID   int
-	getPQSidecar    func(common.Hash) (*antimev.PQSidecarEntry, bool)
-	txSigner        types.Signer
+	isPQ             bool
+	pqCommitteeCurr  *pqtpke.CommitteePublicKey
+	pqLocalNodeID    int
+	pqNodeIDByAddr   map[common.Address]int
+	getPQSidecar     func(common.Hash) (*antimev.PQSidecarEntry, bool)
+	txSigner         types.Signer
+	missingPQSidecar bool
 
 	// finalTransactions is the cached final list of transactions formed after TPKE/PQ
 	// decryption of Envelopes content. This list includes both simple standard and
@@ -119,19 +122,24 @@ func (p *PreBlock) setDataV1(pk dbft.PrivateKey) error {
 			}
 		}
 
-		// Use "try our best" approach and proceed without decryption if error happens.
-		sharesCurr, err = pk.(*Signer).AmevKeystore.DecryptWithShare(encryptedKeysCurr)
-		if err != nil {
-			log.Error("failed to construct decryption shares for the current DKG round, skipping",
-				"round", p.dkgRound,
-				"error", err)
-		}
-		if p.dkgRound >= crossEpochDecryptionStartRound {
-			sharesPrev, err = pk.(*Signer).AmevKeystore.DecryptWithReshare(encryptedKeysPrev)
-			if err != nil {
-				log.Error("failed to construct decryption shares for the previous DKG round, skipping",
-					"round", p.dkgRound-1,
-					"error", err)
+		ks := pk.(*Signer).AmevKeystore
+		if ks != nil {
+			// Use "try our best" approach and proceed without decryption if error happens.
+			if len(encryptedKeysCurr) > 0 {
+				sharesCurr, err = ks.DecryptWithShare(encryptedKeysCurr)
+				if err != nil {
+					log.Error("failed to construct decryption shares for the current DKG round, skipping",
+						"round", p.dkgRound,
+						"error", err)
+				}
+			}
+			if p.dkgRound >= crossEpochDecryptionStartRound && len(encryptedKeysPrev) > 0 {
+				sharesPrev, err = ks.DecryptWithReshare(encryptedKeysPrev)
+				if err != nil {
+					log.Error("failed to construct decryption shares for the previous DKG round, skipping",
+						"round", p.dkgRound-1,
+						"error", err)
+				}
 			}
 		}
 	}
@@ -169,19 +177,42 @@ func (p *PreBlock) setDataV2(pk dbft.PrivateKey) error {
 
 // Verify implements [dbft.PreBlock] interface.
 func (p *PreBlock) Verify(pub dbft.PublicKey, data []byte) error {
+	valAddr := pub.(*PublicKey).Account
 	if p.isPQ {
 		sharesCurr, err := decodeSharesV2(data)
 		if err != nil {
 			return fmt.Errorf("failed to decode V2 PQ decryption shares: %w", err)
 		}
-		if len(sharesCurr) > len(p.envelopesV2) {
-			return fmt.Errorf("invalid V2 PQ decryption shares count: expected not more than %d, got %d", len(p.envelopesV2), len(sharesCurr))
+		if len(sharesCurr) != 0 && len(sharesCurr) != len(p.envelopesV2) {
+			return fmt.Errorf("invalid V2 PQ decryption shares count: expected 0 or %d, got %d", len(p.envelopesV2), len(sharesCurr))
 		}
-		if len(sharesCurr) != len(p.envelopesV2) {
-			log.Error("some V2 PQ decryption shares are missing",
-				"validator", pub.(*PublicKey).Account,
-				"expected", len(p.envelopesV2),
-				"got", len(sharesCurr))
+		if len(sharesCurr) == 0 {
+			if len(p.envelopesV2) > 0 {
+				log.Error("some V2 PQ decryption shares are missing",
+					"validator", valAddr,
+					"expected", len(p.envelopesV2),
+					"got", 0)
+			}
+			return nil
+		}
+		if p.pqCommitteeCurr == nil {
+			return fmt.Errorf("unexpected V2 PQ decryption shares without active committee")
+		}
+		nodeID, ok := p.pqNodeIDByAddr[valAddr]
+		if !ok || nodeID <= 0 {
+			return fmt.Errorf("unknown PQ committee node ID for validator %s", valAddr)
+		}
+		for i, d := range p.envelopesV2 {
+			if d.entry == nil || d.entry.Envelope == nil {
+				return fmt.Errorf("missing PQ sidecar for envelope %d during share verification", i)
+			}
+			sh, err := pqtpke.UnmarshalSharePayload(nodeID, sharesCurr[i][:])
+			if err != nil {
+				return fmt.Errorf("invalid V2 PQ share payload for envelope %d: %w", i, err)
+			}
+			if err := pqtpke.VerifyDecryptionShare(p.pqCommitteeCurr, d.entry.Envelope, d.context, sh); err != nil {
+				return fmt.Errorf("V2 PQ share verification failed for validator %s envelope %d: %w", valAddr, i, err)
+			}
 		}
 		return nil
 	}
@@ -190,13 +221,23 @@ func (p *PreBlock) Verify(pub dbft.PublicKey, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("failed to decode V1 decryption shares: %w", err)
 	}
-	n := len(sharesCurr) + len(sharesPrev)
-	if n > len(p.envelopesV1) {
-		return fmt.Errorf("invalid V1 decryption shares count: expected not more than %d, got %d/%d", len(p.envelopesV1), len(sharesCurr), len(sharesPrev))
+	var expectedCurr, expectedPrev int
+	for _, d := range p.envelopesV1 {
+		if d.dkgRound == p.dkgRound {
+			expectedCurr++
+		} else {
+			expectedPrev++
+		}
 	}
-	if n != len(p.envelopesV1) {
+	if len(sharesCurr) != 0 && len(sharesCurr) != expectedCurr {
+		return fmt.Errorf("invalid V1 current-round decryption shares count: expected 0 or %d, got %d", expectedCurr, len(sharesCurr))
+	}
+	if len(sharesPrev) != 0 && len(sharesPrev) != expectedPrev {
+		return fmt.Errorf("invalid V1 previous-round decryption shares count: expected 0 or %d, got %d", expectedPrev, len(sharesPrev))
+	}
+	if len(sharesCurr)+len(sharesPrev) != len(p.envelopesV1) {
 		log.Error("some V1 decryption shares are missing",
-			"validator", pub.(*PublicKey).Account,
+			"validator", valAddr,
 			"expected", len(p.envelopesV1),
 			"got for current round", len(sharesCurr),
 			"got for previous round", len(sharesPrev))
@@ -215,18 +256,22 @@ func (b *PreBlock) SetTransactions(txx []*types.Transaction) {
 	b.transactions = txx
 	if b.isPQ {
 		var envelopes []envelopeDataV2
+		b.missingPQSidecar = false
 		if b.dkgRound > 0 && b.pqCommitteeCurr != nil {
 			for i, tx := range txx {
 				if !antimev.IsEnvelopeV2(tx) || b.txSigner == nil {
 					continue
 				}
-				d, err := decodeEnvelopeDataV2(tx, b.txSigner, b.getPQSidecar)
-				if err != nil {
-					// Missing sidecar or malformed V2 envelope; leave as fallback to GovReward.
+				hdr, err := antimev.DecodeEnvelopeV2(tx)
+				if err != nil || hdr.Epoch != b.dkgRound {
+					// Malformed or cross-epoch V2 envelopes deterministically fall back to GovReward.
 					continue
 				}
-				if d.header.Epoch != b.dkgRound {
-					// Only current-round PQ envelopes are decrypted; cross-epoch envelopes fall back to GovReward.
+				d, err := decodeEnvelopeDataV2(tx, b.txSigner, b.getPQSidecar)
+				if err != nil {
+					if errors.Is(err, antimev.ErrPQSidecarNotFound) {
+						b.missingPQSidecar = true
+					}
 					continue
 				}
 				d.index = i

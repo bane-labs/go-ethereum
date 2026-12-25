@@ -156,7 +156,7 @@ func (tkg *thresholdKeyGroup) reshareRecovered(size int, threshold int) ([]*big.
 			fis = append(fis, ss)
 		}
 	}
-	if len(tkg.receivedSecrets) < threshold {
+	if threshold <= 0 || len(is) < threshold {
 		return nil, nil, ErrInvalidRecover
 	}
 	// Recover the secret

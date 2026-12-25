@@ -1,6 +1,7 @@
 package dbft
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/accounts"
@@ -48,6 +49,9 @@ func (s *Signer) signBlock(extra dbftutil.Extra, blockRLP []byte) ([]byte, error
 		case dbftutil.ExtraV1ECDSAScheme:
 			return s.SignFn(accounts.Account{Address: s.Signer}, accounts.MimetypeTextPlain, blockRLP)
 		case dbftutil.ExtraV1ThresholdScheme:
+			if s.AmevKeystore == nil {
+				return nil, errors.New("anti-MEV keystore is not initialized")
+			}
 			share, err := s.AmevKeystore.SignShare(blockRLP, v == dbftutil.ExtraV1)
 			if err != nil {
 				return nil, fmt.Errorf("failed to sign share: %w", err)

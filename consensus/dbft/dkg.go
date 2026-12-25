@@ -118,6 +118,11 @@ func (c *DBFT) handleDKG(snapshot *snapshot, keystore *antimev.KeyStore, h *type
 	// stateless ML-KEM-768 key registration and onPersistV3 bundle packing using
 	// the standalone PQKeyStore (legacy antimev-keystore is no longer required).
 	if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number) {
+		// Wake watcher so any pre-fork BLS tasks are dropped immediately.
+		select {
+		case c.dkgTaskWatcherCh <- nil:
+		default:
+		}
 		return c.handlePQKeySync(snapshot, h, state, suspended)
 	}
 	// Pre-fork readiness: if NeoXPQAMEVBlock is scheduled and the standalone
@@ -149,14 +154,26 @@ func (c *DBFT) handleDKG(snapshot *snapshot, keystore *antimev.KeyStore, h *type
 	if snapshot.initDone && currentHeight >= snapshot.EpochStartHeight+epochDuration {
 		// Only operate when the round in snapshot is the lastest for the keystore, otherwise ignore.
 		if snapshot.Round == uint64(keystore.Round())+1 {
-			// In case the node missed the whole sharing period.
+			// In case the node missed the whole sharing period, fetch the new epoch's
+			// consensus list from chain state instead of leaving PendingCNs empty.
+			if len(snapshot.PendingCNs) == 0 {
+				if cns, err := getCurrentConsensus(c.backend, state, h); err == nil {
+					snapshot.PendingCNs = cns
+				} else {
+					log.Warn("failed to fetch consensus list on skipped share period", "round", snapshot.Round, "err", err)
+				}
+			}
 			if !keystore.IsSharing() {
 				keystore.OnSharePeriodStart(false)
 			}
 			indexOfSharing := slices.Index(snapshot.PendingCNs, amevAddress) + 1
-			if indexOfSharing > 0 {
+			isMember := indexOfSharing > 0
+			if isMember {
 				if err := c.syncThisRoundSecrets(snapshot, keystore, indexOfSharing, state, h); err != nil {
-					return fmt.Errorf("failed to sync sharing DKG, err: %v", err)
+					// Degrade to public-key-only mode instead of stalling snapshot reset forever.
+					log.Warn("failed to sync sharing DKG, degrading to public-key mode", "round", snapshot.Round, "err", err)
+					isMember = false
+					indexOfSharing = 0
 				}
 			}
 			// If indexOfSharing is 0, then selfPvss should be nil.
@@ -173,7 +190,7 @@ func (c *DBFT) handleDKG(snapshot *snapshot, keystore *antimev.KeyStore, h *type
 			if err != nil {
 				return fmt.Errorf("failed to fetch aggregated commitment, err: %v", err)
 			}
-			err = keystore.OnEpochChange(selfPvss, aggregatedCommitment, lastCommitment, indexOfSharing > 0)
+			err = keystore.OnEpochChange(selfPvss, aggregatedCommitment, lastCommitment, isMember)
 			if err != nil {
 				return fmt.Errorf("failed to change keystore epoch, err: %v", err)
 			}
@@ -210,7 +227,7 @@ func (c *DBFT) handleDKG(snapshot *snapshot, keystore *antimev.KeyStore, h *type
 	keystoreRound := keystore.Round()
 	// If keystore has a round of future, then return an error.
 	if keystoreRound > int(snapshot.Round)-1 {
-		log.Crit("invalid antimev keystore round index", "expect", snapshot.Round-1, "get", keystoreRound)
+		return fmt.Errorf("invalid antimev keystore round index: expect <= %d, got %d", snapshot.Round-1, keystoreRound)
 	}
 	// If this round failed but keystore is still in a sharing state.
 	if keystoreRound == int(snapshot.Round)-1 && currentHeight < shareStartHeight && keystore.IsSharing() {
@@ -427,14 +444,20 @@ executeLoop:
 				sevenMsgPK   *groth16.ProvingKey
 			)
 			c.lock.RLock()
+			signer := c.signer
 			sender := c.signer
 			if c.amevKeystore != nil {
 				sender = c.amevKeystore.Address()
 			}
+			zkFiles := c.zkFiles
 			c.lock.RUnlock()
 
 			// Handle new tasks immediately but one by one.
 			for _, task := range *pendingList {
+				if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(c.chain.CurrentHeader().Number) {
+					log.Info("Skipping legacy BLS DKG task after NeoXPQAMEV activation", "method", task.Method)
+					break
+				}
 				switch task.Method {
 				case "share", "reshare", "reshareRecovered":
 					// Prove the encryption of seven new messages.
@@ -442,7 +465,8 @@ executeLoop:
 					pvss := task.Params[1].([]byte)
 					pubs := task.Params[2].([]*ecies.PublicKey)
 					if len(ss) != len(pubs) {
-						panic(fmt.Errorf("%s task array mismatch: secrets %d, keys %d", task.Method, len(ss), len(pubs)))
+						log.Error("DKG task array mismatch", "method", task.Method, "secrets", len(ss), "keys", len(pubs))
+						continue
 					}
 					// Convert types.
 					fis := make([]*fr.Element, len(ss))
@@ -460,32 +484,44 @@ executeLoop:
 					// Send transactions based on ZK settings.
 					switch task.ZKVersion {
 					case 0:
+						if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(c.chain.CurrentHeader().Number) {
+							log.Info("Aborting legacy BLS DKG tx after NeoXPQAMEV activation", "method", task.Method)
+							continue
+						}
 						// Send the transaction.
-						txHash, err := sendTransactionToKeyManagement(c.txAPI, c.signer, task.Method, task.ZKVersion, pvss, msgs)
+						txHash, err := sendTransactionToKeyManagement(c.txAPI, signer, task.Method, task.ZKVersion, pvss, msgs)
 						if err != nil {
 							log.Error("failed to send DKG transaction", "err", err)
 						} else {
 							task.TxHash = txHash
+							if c.backend != nil {
+								task.SendHeight = c.backend.CurrentBlock().Number.Uint64()
+							}
 							log.Info("DKG transaction sent", "txHash", txHash)
 						}
 						task.Params = []interface{}{pvss, msgs}
 					case 1:
 						// The circuit setup is limited for proofs of 7-message tasks, so disable zk for a privnet in different sizes.
 						if len(fis) != 7 {
-							panic(fmt.Errorf("invalid number of %s message inputs: expect 7, get %d", task.Method, len(fis)))
+							log.Error("Invalid number of DKG message inputs", "method", task.Method, "expect", 7, "got", len(fis))
+							continue
+						}
+						if zkFiles == nil {
+							log.Error("ZK files not configured for DKG proving", "method", task.Method)
+							continue
 						}
 						var err error
 						if sevenMsgR1CS == nil {
-							sevenMsgR1CS, err = helper.ReadCCS(c.zkFiles.sevenMsgR1CSPath)
+							sevenMsgR1CS, err = helper.ReadCCS(zkFiles.sevenMsgR1CSPath)
 							if err != nil {
-								log.Error("invalid r1cs file", "file", c.zkFiles.sevenMsgR1CSPath, "err", err)
+								log.Error("invalid r1cs file", "file", zkFiles.sevenMsgR1CSPath, "err", err)
 								continue
 							}
 						}
 						if sevenMsgPK == nil {
-							sevenMsgPK, err = helper.ReadProvingKey(c.zkFiles.sevenMsgProvingKeyPath)
+							sevenMsgPK, err = helper.ReadProvingKey(zkFiles.sevenMsgProvingKeyPath)
 							if err != nil {
-								log.Error("invalid proving key file", "file", c.zkFiles.sevenMsgProvingKeyPath, "err", err)
+								log.Error("invalid proving key file", "file", zkFiles.sevenMsgProvingKeyPath, "err", err)
 								continue
 							}
 						}
@@ -495,13 +531,20 @@ executeLoop:
 							log.Error("failed to prove DKG", "method", task.Method)
 							continue
 						}
+						if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(c.chain.CurrentHeader().Number) {
+							log.Info("Aborting legacy BLS DKG tx after NeoXPQAMEV activation", "method", task.Method)
+							continue
+						}
 						proofData, cmts, cmtPok := helper.GetContractInput(proof)
 						// Send the transaction.
-						txHash, err := sendTransactionToKeyManagement(c.txAPI, c.signer, task.Method, task.ZKVersion, pvss, msgs, proofData, cmts, cmtPok)
+						txHash, err := sendTransactionToKeyManagement(c.txAPI, signer, task.Method, task.ZKVersion, pvss, msgs, proofData, cmts, cmtPok)
 						if err != nil {
 							log.Error("failed to send DKG transaction", "err", err)
 						} else {
 							task.TxHash = txHash
+							if c.backend != nil {
+								task.SendHeight = c.backend.CurrentBlock().Number.Uint64()
+							}
 							log.Info("DKG transaction sent", "txHash", txHash)
 						}
 						task.Params = []interface{}{pvss, msgs, proofData, cmts, cmtPok}
@@ -517,7 +560,8 @@ executeLoop:
 					ss := task.Params[1].([]*big.Int)
 					pubs := task.Params[2].([]*ecies.PublicKey)
 					if len(ss) != len(pubs) || len(ss) != len(indexes) {
-						panic(fmt.Errorf("%s task array mismatch: indexes %d, secrets %d, keys %d", task.Method, len(indexes), len(ss), len(pubs)))
+						log.Error("DKG task array mismatch", "method", task.Method, "indexes", len(indexes), "secrets", len(ss), "keys", len(pubs))
+						continue
 					}
 					// Convert types.
 					fis := make([]*fr.Element, len(ss))
@@ -539,16 +583,27 @@ executeLoop:
 					// Send transactions based on ZK settings.
 					switch task.ZKVersion {
 					case 0:
+						if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(c.chain.CurrentHeader().Number) {
+							log.Info("Aborting legacy BLS DKG tx after NeoXPQAMEV activation", "method", task.Method)
+							continue
+						}
 						// Send the transaction.
-						txHash, err := sendTransactionToKeyManagement(c.txAPI, c.signer, task.Method, task.ZKVersion, idxsBigInt, msgs)
+						txHash, err := sendTransactionToKeyManagement(c.txAPI, signer, task.Method, task.ZKVersion, idxsBigInt, msgs)
 						if err != nil {
 							log.Error("failed to send DKG transaction", "err", err)
 						} else {
 							task.TxHash = txHash
+							if c.backend != nil {
+								task.SendHeight = c.backend.CurrentBlock().Number.Uint64()
+							}
 							log.Info("DKG transaction sent", "txHash", txHash)
 						}
 						task.Params = []interface{}{idxsBigInt, msgs}
 					case 1:
+						if zkFiles == nil {
+							log.Error("ZK files not configured for DKG proving", "method", task.Method)
+							continue
+						}
 						// Compute zk proof.
 						var (
 							r1cs       constraint.ConstraintSystem
@@ -557,43 +612,51 @@ executeLoop:
 						)
 						switch len(indexes) {
 						case 1:
-							r1cs, err = helper.ReadCCS(c.zkFiles.oneMsgR1CSPath)
+							r1cs, err = helper.ReadCCS(zkFiles.oneMsgR1CSPath)
 							if err != nil {
-								log.Error("invalid r1cs file", "file", c.zkFiles.oneMsgR1CSPath, "err", err)
+								log.Error("invalid r1cs file", "file", zkFiles.oneMsgR1CSPath, "err", err)
 								continue
 							}
-							provingKey, err = helper.ReadProvingKey(c.zkFiles.oneMsgProvingKeyPath)
+							provingKey, err = helper.ReadProvingKey(zkFiles.oneMsgProvingKeyPath)
 							if err != nil {
-								log.Error("invalid proving key file", "file", c.zkFiles.oneMsgProvingKeyPath, "err", err)
+								log.Error("invalid proving key file", "file", zkFiles.oneMsgProvingKeyPath, "err", err)
 								continue
 							}
 						case 2:
-							r1cs, err = helper.ReadCCS(c.zkFiles.twoMsgR1CSPath)
+							r1cs, err = helper.ReadCCS(zkFiles.twoMsgR1CSPath)
 							if err != nil {
-								log.Error("invalid r1cs file", "file", c.zkFiles.twoMsgR1CSPath, "err", err)
+								log.Error("invalid r1cs file", "file", zkFiles.twoMsgR1CSPath, "err", err)
 								continue
 							}
-							provingKey, err = helper.ReadProvingKey(c.zkFiles.twoMsgProvingKeyPath)
+							provingKey, err = helper.ReadProvingKey(zkFiles.twoMsgProvingKeyPath)
 							if err != nil {
-								log.Error("invalid proving key file", "file", c.zkFiles.twoMsgProvingKeyPath, "err", err)
+								log.Error("invalid proving key file", "file", zkFiles.twoMsgProvingKeyPath, "err", err)
 								continue
 							}
 						default:
 							// The circuit setup is limited for proofs of 1-or-2-message tasks, other cases shouldn't happen.
-							panic(fmt.Errorf("invalid number of %s message inputs: expect 1 or 2, get %d", task.Method, len(fis)))
+							log.Error("Invalid number of DKG recover message inputs", "method", task.Method, "got", len(fis))
+							continue
 						}
 						proof, _, err := zkdkg.ProveMultipleKeyShareEncryption(r1cs, provingKey, sender, pubs, rs, fisInts, encryptedFis, nonces)
 						if err != nil {
 							log.Error("failed to prove DKG", "method", task.Method)
 							continue
 						}
+						if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(c.chain.CurrentHeader().Number) {
+							log.Info("Aborting legacy BLS DKG tx after NeoXPQAMEV activation", "method", task.Method)
+							continue
+						}
 						proofData, cmts, cmtPok := helper.GetContractInput(proof)
 						// Send the transaction.
-						txHash, err := sendTransactionToKeyManagement(c.txAPI, c.signer, task.Method, task.ZKVersion, idxsBigInt, msgs, proofData, cmts, cmtPok)
+						txHash, err := sendTransactionToKeyManagement(c.txAPI, signer, task.Method, task.ZKVersion, idxsBigInt, msgs, proofData, cmts, cmtPok)
 						if err != nil {
 							log.Error("failed to send DKG transaction", "err", err)
 						} else {
 							task.TxHash = txHash
+							if c.backend != nil {
+								task.SendHeight = c.backend.CurrentBlock().Number.Uint64()
+							}
 							log.Info("DKG transaction sent", "txHash", txHash)
 						}
 						task.Params = []interface{}{idxsBigInt, msgs, proofData, cmts, cmtPok}
@@ -607,7 +670,8 @@ executeLoop:
 					// Add the transation to retry list.
 					watchList = append(watchList, task)
 				default:
-					panic(fmt.Errorf("unknown DKG method to prove: %s", task.Method))
+					log.Error("Unknown DKG method to prove", "method", task.Method)
+					continue
 				}
 			}
 			// Release the cache when the task list is fully handled.
@@ -653,6 +717,13 @@ watchLoop:
 				watchTaskList = append(watchTaskList, *newWatchList...)
 			}
 			currentHeight := c.backend.CurrentBlock().Number.Uint64()
+			if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(new(big.Int).SetUint64(currentHeight)) {
+				if len(watchTaskList) > 0 {
+					log.Info("Clearing legacy BLS DKG watch list after NeoXPQAMEV activation", "dropped", len(watchTaskList))
+					watchTaskList = nil
+				}
+				continue
+			}
 			log.Info("DKG task watcher", "currentHeight", currentHeight, "watchListLength", len(watchTaskList))
 
 			// Loop tasks in watchTaskList.

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -67,6 +68,10 @@ type (
 		InvocationScript []byte
 	}
 )
+
+// maxRecoveryPayloads bounds the number of compact payloads in a recovery message
+// (ValidatorIndex is uint8, so at most 256 validators can exist).
+const maxRecoveryPayloads = 256
 
 var _ dbft.RecoveryMessage[common.Hash, *types.Transaction] = (*recoveryMessage)(nil)
 
@@ -136,7 +141,7 @@ func (m *recoveryMessage) GetPrepareRequest(p dbft.ConsensusPayload[common.Hash,
 		}
 	}
 
-	if compact == nil {
+	if compact == nil || int(primary) >= len(validators) {
 		return nil
 	}
 
@@ -154,9 +159,12 @@ func (m *recoveryMessage) GetPrepareResponses(p dbft.ConsensusPayload[common.Has
 		return nil
 	}
 
-	ps := make([]dbft.ConsensusPayload[common.Hash, *types.Transaction], len(m.PreparationPayloads))
+	ps := make([]dbft.ConsensusPayload[common.Hash, *types.Transaction], 0, len(m.PreparationPayloads))
 
-	for i, resp := range m.PreparationPayloads {
+	for _, resp := range m.PreparationPayloads {
+		if resp == nil || int(resp.ValidatorIndex) >= len(validators) {
+			continue
+		}
 		r := fromPayload(prepareResponseType, p.(*Payload), &prepareResponse{
 			PreparationHashExt: *m.PreparationHashExt,
 		})
@@ -164,7 +172,7 @@ func (m *recoveryMessage) GetPrepareResponses(p dbft.ConsensusPayload[common.Has
 		r.Sender = validators[resp.ValidatorIndex].(*PublicKey).Account
 		r.Witness = resp.InvocationScript
 
-		ps[i] = r
+		ps = append(ps, r)
 	}
 
 	return ps
@@ -172,9 +180,12 @@ func (m *recoveryMessage) GetPrepareResponses(p dbft.ConsensusPayload[common.Has
 
 // GetChangeViews implements the payload.RecoveryMessage interface.
 func (m *recoveryMessage) GetChangeViews(p dbft.ConsensusPayload[common.Hash, *types.Transaction], validators []dbft.PublicKey) []dbft.ConsensusPayload[common.Hash, *types.Transaction] {
-	ps := make([]dbft.ConsensusPayload[common.Hash, *types.Transaction], len(m.ChangeViewPayloads))
+	ps := make([]dbft.ConsensusPayload[common.Hash, *types.Transaction], 0, len(m.ChangeViewPayloads))
 
-	for i, cv := range m.ChangeViewPayloads {
+	for _, cv := range m.ChangeViewPayloads {
+		if cv == nil || int(cv.ValidatorIndex) >= len(validators) || cv.OriginalViewNumber == math.MaxUint8 {
+			continue
+		}
 		c := fromPayload(changeViewType, p.(*Payload), &changeView{
 			newViewNumber: cv.OriginalViewNumber + 1,
 			TimestampExt:  cv.Timestamp,
@@ -184,7 +195,7 @@ func (m *recoveryMessage) GetChangeViews(p dbft.ConsensusPayload[common.Hash, *t
 		c.Sender = validators[cv.ValidatorIndex].(*PublicKey).Account
 		c.Witness = cv.InvocationScript
 
-		ps[i] = c
+		ps = append(ps, c)
 	}
 
 	return ps
@@ -192,15 +203,19 @@ func (m *recoveryMessage) GetChangeViews(p dbft.ConsensusPayload[common.Hash, *t
 
 // GetPreCommits implements the payload.RecoveryMessage interface.
 func (m *recoveryMessage) GetPreCommits(p dbft.ConsensusPayload[common.Hash, *types.Transaction], validators []dbft.PublicKey) []dbft.ConsensusPayload[common.Hash, *types.Transaction] {
-	ps := make([]dbft.ConsensusPayload[common.Hash, *types.Transaction], len(m.PreCommitPayloads))
+	ps := make([]dbft.ConsensusPayload[common.Hash, *types.Transaction], 0, len(m.PreCommitPayloads))
 
-	for i, c := range m.PreCommitPayloads {
+	for _, c := range m.PreCommitPayloads {
+		if c == nil || int(c.ValidatorIndex) >= len(validators) {
+			continue
+		}
 		cc := fromPayload(preCommitType, p.(*Payload), &preCommit{dataExt: c.Data})
+		cc.message.ViewNumber = c.ViewNumber
 		cc.SetValidatorIndex(uint16(c.ValidatorIndex))
 		cc.Sender = validators[c.ValidatorIndex].(*PublicKey).Account
 		cc.Witness = c.InvocationScript
 
-		ps[i] = cc
+		ps = append(ps, cc)
 	}
 
 	return ps
@@ -208,15 +223,19 @@ func (m *recoveryMessage) GetPreCommits(p dbft.ConsensusPayload[common.Hash, *ty
 
 // GetCommits implements the payload.RecoveryMessage interface.
 func (m *recoveryMessage) GetCommits(p dbft.ConsensusPayload[common.Hash, *types.Transaction], validators []dbft.PublicKey) []dbft.ConsensusPayload[common.Hash, *types.Transaction] {
-	ps := make([]dbft.ConsensusPayload[common.Hash, *types.Transaction], len(m.CommitPayloads))
+	ps := make([]dbft.ConsensusPayload[common.Hash, *types.Transaction], 0, len(m.CommitPayloads))
 
-	for i, c := range m.CommitPayloads {
+	for _, c := range m.CommitPayloads {
+		if c == nil || int(c.ValidatorIndex) >= len(validators) {
+			continue
+		}
 		cc := fromPayload(commitType, p.(*Payload), &commit{version: m.version, signature: c.Signature})
+		cc.message.ViewNumber = c.ViewNumber
 		cc.SetValidatorIndex(uint16(c.ValidatorIndex))
 		cc.Sender = validators[c.ValidatorIndex].(*PublicKey).Account
 		cc.Witness = c.InvocationScript
 		cc.getBlockExtraVersion = func(_ *big.Int) dbftutil.ExtraVersion { return m.version }
-		ps[i] = cc
+		ps = append(ps, cc)
 	}
 
 	return ps
@@ -268,9 +287,30 @@ func (m *recoveryMessage) DecodeRLP(s *rlp.Stream) error {
 		return err
 	}
 
-	// Perform some validity checks.
+	// Perform validity and DoS bounds checks.
+	if len(aux.PreparationPayloads) > maxRecoveryPayloads ||
+		len(aux.PreCommitPayloads) > maxRecoveryPayloads ||
+		len(aux.CommitPayloads) > maxRecoveryPayloads ||
+		len(aux.ChangeViewPayloads) > maxRecoveryPayloads {
+		return errors.New("recovery message exceeds maximum payload count")
+	}
 	if aux.PrepareRequest != nil && aux.PrepareRequest.Type != prepareRequestType {
 		return errors.New("recovery message PrepareRequest has wrong type")
+	}
+	for i, p := range aux.PreparationPayloads {
+		if p == nil {
+			return fmt.Errorf("recovery message PreparationPayloads[%d] is nil", i)
+		}
+	}
+	for i, c := range aux.CommitPayloads {
+		if c == nil {
+			return fmt.Errorf("recovery message CommitPayloads[%d] is nil", i)
+		}
+	}
+	for i, cv := range aux.ChangeViewPayloads {
+		if cv == nil {
+			return fmt.Errorf("recovery message ChangeViewPayloads[%d] is nil", i)
+		}
 	}
 	for i, pc := range aux.PreCommitPayloads {
 		if pc == nil {

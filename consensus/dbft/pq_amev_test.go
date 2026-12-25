@@ -129,6 +129,11 @@ func TestPreBlockPQEndToEndDecryption(t *testing.T) {
 		Cache:    cache,
 	}))
 
+	nodeIDs := make(map[common.Address]int, len(valAddrs))
+	for i, addr := range valAddrs {
+		nodeIDs[addr] = i + 1
+	}
+
 	// Build a PreBlock with enforceECDSASignatures=true (Phase 1 Commit fallback) and isPQ=true.
 	pre := &PreBlock{
 		header:                 &types.Header{Number: big.NewInt(100)},
@@ -136,6 +141,7 @@ func TestPreBlockPQEndToEndDecryption(t *testing.T) {
 		enforceECDSASignatures: true,
 		isPQ:                   true,
 		pqCommitteeCurr:        committee,
+		pqNodeIDByAddr:         nodeIDs,
 		getPQSidecar:           pool.Get,
 		txSigner:               txSigner,
 	}

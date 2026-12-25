@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"math/big"
 	"os"
 	"sync"
@@ -99,6 +100,9 @@ const (
 	// commitWitnessCacheSize bounds the in-memory LRU cache of recent ExtraV3
 	// off-header Commit witnesses.
 	commitWitnessCacheSize = 64
+	// maxFutureConsensusBlocks caps how far ahead of current head a dBFT payload
+	// may be accepted into the future-message cache.
+	maxFutureConsensusBlocks = uint64(16)
 )
 
 // Various error messages to mark blocks invalid. These should be private to
@@ -236,7 +240,10 @@ type DBFT struct {
 	scope        event.SubscriptionScope // Subscription scope for dBFT events
 
 	dbft             *dbft.DBFT[common.Hash, *types.Transaction]
+	lifecycleMu      sync.Mutex
 	dbftStarted      atomic.Bool
+	closed           atomic.Bool
+	closeOnce        sync.Once
 	status           atomic.Pointer[dbftproto.NodeInfo]
 	eventLoopRunning atomic.Bool
 	wg               sync.WaitGroup
@@ -277,6 +284,7 @@ type DBFT struct {
 
 	// chain and mempool instances needed for proper dBFT callbacks functioning.
 	chain        ChainHeaderReader
+	beacon       Beacon
 	pendingCache beaconCache
 
 	// signerConfig is a types.Signer used to retrieve transactions signer
@@ -331,11 +339,17 @@ func New(chainCfg *params.ChainConfig, db ethdb.Database) (*DBFT, error) {
 		dkgEnablingHeight:     -1,
 		antiMEVEnablingHeight: -1,
 	}
+	if cfg.DBFTConfig == nil {
+		return nil, errors.New("missing dBFT consensus configuration")
+	}
 	if cfg.SecondsPerBlock == 0 {
 		return nil, errors.New("zero-period dBFT chain is not supported")
 	}
 	if cfg.Coinbase == (common.Address{}) {
 		return nil, errors.New("empty dBFT Coinbase is not allowed, need to specify mining rewards receiver")
+	}
+	if len(cfg.StandByValidators) == 0 {
+		return nil, errors.New("empty StandByValidators in dBFT config")
 	}
 	// Set any missing consensus parameters to their defaults
 	bftCfg := *cfg.DBFTConfig
@@ -361,7 +375,7 @@ func New(chainCfg *params.ChainConfig, db ethdb.Database) (*DBFT, error) {
 		blobEvents:      make(chan []common.Hash, blobSubCap),
 		pqSidecarEvents: make(chan []common.Hash, blobSubCap),
 		chainHeadEvents: make(chan core.ChainHeadEvent, 2),
-		syncingEvents:   make(chan bool, 2),
+		syncingEvents:   make(chan bool, 16),
 
 		quit: make(chan struct{}),
 
@@ -539,14 +553,14 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 	if err != nil {
 		var count int
 		for _, cm := range c.dbft.Context.CommitPayloads {
-			if cm != nil {
+			if cm != nil && cm.ViewNumber() == c.dbft.Context.ViewNumber {
 				count++
 			}
 		}
 		if !errors.Is(err, antimev.ErrSigAggregation) || count == c.dbft.N() {
-			log.Crit("bug: unexpected error during signature aggregation", "error", err)
+			log.Error("failed to aggregate block witness", "height", dbftBlock.header.Number, "view", c.dbft.Context.ViewNumber, "commits", count, "error", err)
 		}
-		// Not enough valid shares, waiting for more Commits to be collected.
+		// Not enough valid shares or transient witness error; return error so dBFT does not mark block processed.
 		return fmt.Errorf("failed to construct block witness: %w", err)
 	}
 	header := types.CopyHeader(dbftBlock.header)
@@ -559,10 +573,9 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 	if isV3 {
 		// ExtraV3 keeps header.Extra immutable after Commit so BlockHash(H) is
 		// 100% deterministic across all validators regardless of Commit order.
-		// Attach the Commit witness off-header for tip verification and persist
-		// it for embedding as LastCommit in block H+1.
+		// Attach the Commit witness off-header for tip verification; persist it
+		// only after PutBlock succeeds (or the canonical block is already present).
 		block = block.WithCommitWitness(witness)
-		c.SaveCommitWitness(block.Hash(), witness)
 	}
 
 	// Attach the computed block access list so it gets persisted alongside the
@@ -575,13 +588,18 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 
 	// Firstly, notify chain about new block.
 	if err := c.blockQueue.PutBlock(block); err != nil {
-		// The block might already be added via the regular network
-		// interaction.
+		// The block might already have been added via regular network sync.
+		// If it is not on the canonical chain, return an error so dBFT does not
+		// mark the height processed and deadlock waiting for chainHeadEvents.
 		if h := c.chain.GetHeaderByNumber(block.Number().Uint64()); h == nil {
-			log.Warn("error on enqueue block", "error", err.Error())
+			log.Warn("error on enqueue block", "number", block.NumberU64(), "hash", block.Hash(), "error", err.Error())
+			return fmt.Errorf("failed to enqueue block %d (%s): %w", block.NumberU64(), block.Hash(), err)
 		}
 	}
 
+	if isV3 {
+		c.SaveCommitWitness(block.Hash(), witness)
+	}
 	c.postBlock(block.Header(), state)
 	c.cleanupConfirmedPQSidecars(dbftBlock.pqSidecarHashes)
 	return nil
@@ -603,8 +621,8 @@ func (c *DBFT) newBlockFromContextCb(ctx *dbft.Context[common.Hash, *types.Trans
 		}
 
 		// If we're primary, then reuse sealing state got after PrepareRequest
-		// construction.
-		if ctx.IsPrimary() {
+		// construction if it matches the current block height.
+		if ctx.IsPrimary() && c.sealingBlock != nil && c.sealingState != nil && c.sealingBlock.NumberU64() == uint64(ctx.BlockIndex) {
 			res.state = c.sealingState
 			res.receipts = c.sealingReceipts
 			res.accessList = c.sealingBlock.AccessList()
@@ -614,8 +632,8 @@ func (c *DBFT) newBlockFromContextCb(ctx *dbft.Context[common.Hash, *types.Trans
 	pre := ctx.PreBlock().(*PreBlock)
 
 	// Short path if we're primary and there's no Envelopes in the block:
-	// reuse state got after PrepareRequest construction.
-	if ctx.IsPrimary() && pre.finalState == nil {
+	// reuse state got after PrepareRequest construction if it matches current height.
+	if ctx.IsPrimary() && pre.finalState == nil && c.sealingBlock != nil && c.sealingState != nil && c.sealingBlock.NumberU64() == uint64(ctx.BlockIndex) {
 		return &Block{
 			header:              c.sealingBlock.Header(),
 			withdrawals:         c.sealingBlock.Withdrawals(),
@@ -711,7 +729,13 @@ func (c *DBFT) requestTxCb(misses iter.Seq[common.Hash]) {
 	// Retrieve versionedHashes of missing blobs and hashes of missing PQ sidecars
 	// based on PrepareRequest data.
 	ctx := c.dbft.Context
-	req := ctx.PreparationPayloads[ctx.PrimaryIndex].GetPrepareRequest().(*prepareRequest)
+	pReq := ctx.PreparationPayloads[ctx.PrimaryIndex]
+	if pReq == nil {
+		return
+	}
+	req := pReq.GetPrepareRequest().(*prepareRequest)
+	seenBlobs := make(map[common.Hash]struct{}, len(req.missingBlobs))
+	seenPQ := make(map[common.Hash]struct{}, len(req.missingPQSidecars))
 	missingBlobs := make([]common.Hash, 0, len(req.missingBlobs))
 	missingPQ := make([]common.Hash, 0, len(req.missingPQSidecars))
 	for h := range misses {
@@ -721,18 +745,77 @@ func (c *DBFT) requestTxCb(misses iter.Seq[common.Hash]) {
 		}
 		tx := req.Txs[idx]
 		if tx.Type() == types.BlobTxType {
-			missingBlobs = append(missingBlobs, tx.BlobHashes()...)
+			for _, bh := range tx.BlobHashes() {
+				if _, stillMissing := req.missingBlobs[bh]; !stillMissing {
+					continue
+				}
+				if _, dup := seenBlobs[bh]; dup {
+					continue
+				}
+				seenBlobs[bh] = struct{}{}
+				missingBlobs = append(missingBlobs, bh)
+			}
 		} else if hdr, err := antimev.DecodeEnvelopeV2(tx); err == nil {
+			if _, stillMissing := req.missingPQSidecars[hdr.SidecarHash]; !stillMissing {
+				continue
+			}
+			if _, dup := seenPQ[hdr.SidecarHash]; dup {
+				continue
+			}
+			seenPQ[hdr.SidecarHash] = struct{}{}
 			missingPQ = append(missingPQ, hdr.SidecarHash)
 		}
 	}
+
+	// Publish filter lists BEFORE re-checking pendingCache to close the TOCTOU
+	// lost-wakeup window for blobs/sidecars that arrived between
+	// processMissingTransactions and requestTxCb.
 	c.blobCbList.Store(missingBlobs)
-	if len(missingBlobs) > 0 && c.requestBlobs != nil {
-		c.requestBlobs(missingBlobs)
-	}
 	c.pqSidecarCbList.Store(missingPQ)
-	if len(missingPQ) > 0 && c.requestPQSidecars != nil {
-		c.requestPQSidecars(missingPQ)
+
+	var (
+		arrivedBlobs      []common.Hash
+		stillMissingBlobs []common.Hash
+		arrivedPQ         []common.Hash
+		stillMissingPQ    []common.Hash
+	)
+	if c.pendingCache != nil {
+		for _, bh := range missingBlobs {
+			if c.pendingCache.HasBlobs([]common.Hash{bh}) {
+				arrivedBlobs = append(arrivedBlobs, bh)
+			} else {
+				stillMissingBlobs = append(stillMissingBlobs, bh)
+			}
+		}
+		for _, sh := range missingPQ {
+			if c.pendingCache.HasPQSidecars([]common.Hash{sh}) {
+				arrivedPQ = append(arrivedPQ, sh)
+			} else {
+				stillMissingPQ = append(stillMissingPQ, sh)
+			}
+		}
+	} else {
+		stillMissingBlobs = missingBlobs
+		stillMissingPQ = missingPQ
+	}
+
+	if len(arrivedBlobs) > 0 {
+		select {
+		case c.blobEvents <- arrivedBlobs:
+		default:
+		}
+	}
+	if len(stillMissingBlobs) > 0 && c.requestBlobs != nil {
+		c.requestBlobs(stillMissingBlobs)
+	}
+	if len(arrivedPQ) > 0 {
+		select {
+		case c.pqSidecarEvents <- arrivedPQ:
+		default:
+		}
+	}
+	if len(stillMissingPQ) > 0 && c.requestPQSidecars != nil {
+		c.requestPQSidecars(stillMissingPQ)
 	}
 }
 
@@ -830,6 +913,9 @@ func (c *DBFT) newPrepareRequestCb(ts uint64, nonce uint64, txs []*types.Transac
 	}
 	req.ParentExtra = c.lastBlockExtra
 	req.Txs = txs
+	if c.chain.Config().IsNeoXPQAMEV(header.Number) {
+		c.pinActivePQSidecars(dbftBlock.transactions)
+	}
 
 	return req
 }
@@ -937,8 +1023,11 @@ func (c *DBFT) verifyCommitCb(p dbft.ConsensusPayload[common.Hash, *types.Transa
 // verifyPrepareRequestCb is a dbft library setting callback.
 func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *types.Transaction]) error {
 	req := p.GetPrepareRequest().(*prepareRequest)
-	if req.SealingProposal == nil || req.SealingProposal.Number == nil || req.SealingProposal.Number.Sign() <= 0 {
+	if req.SealingProposal == nil || req.SealingProposal.Number == nil || req.SealingProposal.Number.Sign() <= 0 || !req.SealingProposal.Number.IsUint64() {
 		return errors.New("failed to verify PrepareRequest: invalid sealing proposal")
+	}
+	if req.SealingProposal.Number.Uint64() != uint64(c.dbft.BlockIndex) {
+		return fmt.Errorf("failed to verify PrepareRequest: proposal height %d does not match expected %d", req.SealingProposal.Number.Uint64(), c.dbft.BlockIndex)
 	}
 	// Do not verify MixDigest since it depends on block state and will be verified once all transactions
 	// are fetched.
@@ -992,12 +1081,29 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 			return fmt.Errorf("invalid parent: parent's witness verification failed: %w", err)
 		}
 
+		// Verify that updating parent's Extra preserves honestSealHash and yields
+		// the exact ParentHash declared in SealingProposal before persisting it.
+		updatedParentHeader := types.CopyHeader(parentHeader)
+		updatedParentHeader.Extra = req.ParentExtra
+		updatedSealHash, err := honestSealHash(updatedParentHeader)
+		if err != nil {
+			return fmt.Errorf("invalid parent: failed to compute updated parent honest seal hash: %w", err)
+		}
+		if !bytes.Equal(updatedSealHash, c.lastBlockSealHash) {
+			return fmt.Errorf("invalid parent: updated parent honest seal hash mismatch: expected %s, got %s",
+				hex.EncodeToString(c.lastBlockSealHash), hex.EncodeToString(updatedSealHash))
+		}
+		updatedParent := parent.WithSeal(updatedParentHeader)
+		if updatedParent.Hash() != req.SealingProposal.ParentHash {
+			return fmt.Errorf("invalid parent: updated parent hash %s does not match proposal ParentHash %s",
+				updatedParent.Hash(), req.SealingProposal.ParentHash)
+		}
+
 		// After that we assume that parent block is totally valid, and it can be inserted to chain.
 		// Internal fork resolving mechanism will deal with forks.
 		oldHash := c.lastBlockHash
 		oldExtra := c.lastBlockExtra
-		parentHeader.Extra = req.ParentExtra
-		err = c.blockQueue.PutBlock(parent.WithSeal(parentHeader))
+		err = c.blockQueue.PutBlock(updatedParent)
 		if err != nil {
 			err = fmt.Errorf("failed to enqueue parent with updated extra for height %d (old hash %s, new hash %s): %w",
 				req.SealingProposal.Number.Uint64()-1,
@@ -1009,6 +1115,7 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 			return err
 		}
 
+		parentHeader = updatedParentHeader
 		c.lastBlockHash = req.SealingProposal.ParentHash
 		c.lastBlockExtra = req.ParentExtra
 		c.dbft.PrevHash = req.SealingProposal.ParentHash
@@ -1036,6 +1143,12 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 	// sealingTransactions are not needed for proper dBFT functioning (dBFT will collect
 	// transactions via internal mechanism in this consensus view).
 	c.sealingTransactions = nil
+	c.clearSealingState()
+
+	// Pin sidecars referenced by this proposal so TTL/LRU cannot evict them mid-round.
+	if c.chain.Config().IsNeoXPQAMEV(req.SealingProposal.Number) {
+		c.pinActivePQSidecars(req.Txs)
+	}
 
 	// Fill in internal prepareRequest fields.
 	c.processMissingTransactions(req)
@@ -1070,11 +1183,17 @@ func (c *DBFT) processMissingTransactions(req *prepareRequest) {
 		// it to dBFT iff blob is available and verified. Treat missing/empty
 		// blob transactions as missing until the node is able to fetch and
 		// verify the blob.
-		if !c.pendingCache.HasBlobs(tx.BlobHashes()) {
+		if c.pendingCache != nil {
+			missing := false
 			for _, h := range tx.BlobHashes() {
-				missingBlobs[h] = struct{}{}
+				if !c.pendingCache.HasBlobs([]common.Hash{h}) {
+					missingBlobs[h] = struct{}{}
+					missing = true
+				}
 			}
-			missingTxs[tx.Hash()] = i
+			if missing {
+				missingTxs[tx.Hash()] = i
+			}
 		}
 	}
 	req.missingBlobs = missingBlobs
@@ -1096,6 +1215,11 @@ func (c *DBFT) verifyPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction]
 		log.Warn("proposed PreBlock has small timestamp",
 			"ts", dbftBlock.header.Time,
 			"last", c.lastTimestamp)
+		return false
+	}
+	if dbftBlock.missingPQSidecar {
+		log.Warn("proposed PreBlock is missing required current-epoch PQ sidecar",
+			"number", dbftBlock.header.Number)
 		return false
 	}
 	ethBlock := dbftBlock.ToEthBlock()
@@ -1296,14 +1420,19 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 			c.lock.RLock()
 			ks := c.amevKeystore
 			c.lock.RUnlock()
+			if ks == nil {
+				return errors.New("anti-MEV keystore is not initialized")
+			}
 			var err error
-			decryptedTxsBytes, err = ks.AggregateAndDecryptWithShare(encryptedKeysCurr, encryptedMsgsCurr, sharesCurr)
-			if err != nil {
-				// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
-				return fmt.Errorf("failed to decrypt Encrypted transactions for the current DKG round %d, not enough valid shares: %w", pre.dkgRound, err)
+			if len(encryptedKeysCurr) > 0 {
+				decryptedTxsBytes, err = ks.AggregateAndDecryptWithShare(encryptedKeysCurr, encryptedMsgsCurr, sharesCurr)
+				if err != nil {
+					// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
+					return fmt.Errorf("failed to decrypt Encrypted transactions for the current DKG round %d, not enough valid shares: %w", pre.dkgRound, err)
+				}
 			}
 			var decryptedTxsBytesPrev [][]byte
-			if pre.dkgRound >= crossEpochDecryptionStartRound {
+			if pre.dkgRound >= crossEpochDecryptionStartRound && len(encryptedKeysPrev) > 0 {
 				decryptedTxsBytesPrev, err = ks.AggregateAndDecryptWithReshare(encryptedKeysPrev, encryptedMsgsPrev, sharesPrev)
 				if err != nil {
 					// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
@@ -1327,6 +1456,9 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 
 		// Now validate decrypted transactions and construct final list of transactions for the block.
 		parent := c.chain.GetHeader(pre.header.ParentHash, pre.header.Number.Uint64()-1)
+		if parent == nil {
+			return fmt.Errorf("missing parent header %s at height %d", pre.header.ParentHash, pre.header.Number.Uint64()-1)
+		}
 		state, err := c.chain.StateAt(parent.Root, parent.Number, parent.Time)
 		if err != nil {
 			return fmt.Errorf("failed to get parent state: %w", err)
@@ -1351,7 +1483,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 			j                    int
 			txx                  = make([]*types.Transaction, 0)
 			blobGasUsed          uint64
-			envelopes            = make([]*antimev.EnvelopeInfo, envCount)
+			envelopes            = make([]*antimev.EnvelopeInfo, 0, envCount)
 			signer               = types.MakeSigner(c.chain.Config(), pre.header.Number, pre.header.Time)
 			skipAccounts         = make(map[common.Address]bool) // Record accounts have failed transactions in reconstruction.
 			fallbackToPreBlockTx = func(i int, isEnvelope bool, sender common.Address, decrypted *types.Transaction, err error) {
@@ -1361,11 +1493,11 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 						panic("bug: no error is given to fallback an Envelope")
 					}
 					errStr := err.Error()
-					envelopes[j] = &antimev.EnvelopeInfo{
+					envelopes = append(envelopes, &antimev.EnvelopeInfo{
 						Envelope:  pre.transactions[i],
 						Decrypted: decrypted,
 						Err:       &errStr,
-					}
+					})
 					j++
 				}
 				// Use original Envelope or non-envelope transaction as-is.
@@ -1410,14 +1542,15 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		// if we're primary, then reuse receipts got after PrepareRequest construction since
 		// PreBlock verification code is not executed by block proposer.
 		preReceipts := pre.finalReceipts
-		if ctx.IsPrimary() && pre.finalState == nil {
+		if ctx.IsPrimary() && pre.finalState == nil && c.sealingBlock != nil && c.sealingBlock.NumberU64() == pre.header.Number.Uint64() {
 			preReceipts = c.sealingReceipts
 		}
 		if len(preReceipts) != len(pre.transactions) {
 			return fmt.Errorf("number of receipts mismatch: expected %d, actual %d", len(pre.transactions), len(preReceipts))
 		}
 		// No need to reinitialize static pool since it was already initialized in verifyPreBlockCb.
-		// Reset the static pool after processing all transactions.
+		// Always reset the static pool on return, including error paths.
+		defer c.staticPool.ResetStatic()
 		for i := range pre.transactions {
 			isEnvelope := j < envCount && pre.envelopeTxIndex(j) == i
 			sender, err := types.Sender(signer, pre.transactions[i])
@@ -1445,7 +1578,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 				fallbackToPreBlockTx(i, true, sender, nil, errDecryptedDecoding)
 				continue
 			}
-			if err = c.validateDecryptedTx(parent, decryptedTx, pre.transactions[i], preReceipts[i]); err != nil {
+			if err = c.validateDecryptedTx(pre.header, decryptedTx, pre.transactions[i], preReceipts[i]); err != nil {
 				fallbackToPreBlockTx(i, true, sender, decryptedTx, err)
 				continue
 			}
@@ -1463,14 +1596,15 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 			if err != nil {
 				state.RevertToSnapshot(snap)
 				gasPool.Set(gp)
+				c.staticPool.RemoveStatic(decryptedTx.Hash())
 				fallbackToPreBlockTx(i, true, sender, decryptedTx, errDecryptedRejectedByEVM)
 				continue
 			} else {
-				envelopes[j] = &antimev.EnvelopeInfo{
+				envelopes = append(envelopes, &antimev.EnvelopeInfo{
 					Envelope:  pre.transactions[i],
 					Decrypted: decryptedTx,
 					Err:       nil,
-				}
+				})
 				txx = append(txx, decryptedTx)
 				receipts = append(receipts, receipt)
 				allLogs = append(allLogs, receipt.Logs...)
@@ -1499,8 +1633,9 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		pre.finalReceipts = receipts
 		pre.finalGASUsed = gasPool.Used()
 		pre.finalBal = blockAccessList.ToEncodingObj()
-		c.envelopeFeed.Send(envelopes)
-		c.staticPool.ResetStatic()
+		if len(envelopes) > 0 {
+			c.envelopeFeed.Send(envelopes)
+		}
 	}
 	return nil
 }
@@ -1542,9 +1677,16 @@ func (c *DBFT) validateDecryptedTx(head *types.Header, decryptedTx *types.Transa
 		return errDecryptedNonceMismatch
 	}
 
-	// Ensure the gasprice is high enough to replace the envelope transaction
-	baseFee := uint256.MustFromBig(head.BaseFee)
-	if decryptedTx.EffectiveGasTipCmp(envelope, baseFee) < 0 {
+	// Ensure the gasprice covers the block's baseFee and is high enough to replace the envelope transaction.
+	if head.BaseFee != nil {
+		if decryptedTx.GasFeeCapIntCmp(head.BaseFee) < 0 {
+			return errDecryptedUnderpriced
+		}
+		baseFee := uint256.MustFromBig(head.BaseFee)
+		if decryptedTx.EffectiveGasTipCmp(envelope, baseFee) < 0 {
+			return errDecryptedUnderpriced
+		}
+	} else if decryptedTx.EffectiveGasTipCmp(envelope, nil) < 0 {
 		return errDecryptedUnderpriced
 	}
 
@@ -1607,6 +1749,19 @@ func (c *DBFT) newPreBlockFromContext(sealingProposal *types.Header) *PreBlock {
 		round = uint32(c.dkgSnapshot.Round - 1)
 	}
 	isPQ := c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number)
+	var parentHeader *types.Header
+	if isPQ {
+		parentNum := h.Number.Uint64() - 1
+		parentHeader = c.chain.GetHeader(h.ParentHash, parentNum)
+		if parentHeader != nil && c.backend != nil {
+			if onChainRound, err := getRoundNumber(c.backend, nil, parentHeader); err == nil {
+				round = uint32(onChainRound)
+				if c.dkgSnapshot != nil && c.dkgSnapshot.Round != onChainRound+1 {
+					c.dkgSnapshot.Round = onChainRound + 1
+				}
+			}
+		}
+	}
 	res := &PreBlock{
 		header:                 h,
 		dkgRound:               round,
@@ -1619,15 +1774,22 @@ func (c *DBFT) newPreBlockFromContext(sealingProposal *types.Header) *PreBlock {
 		}
 		res.txSigner = types.MakeSigner(c.chain.Config(), h.Number, h.Time)
 		parentNum := h.Number.Uint64() - 1
-		parentHeader := c.chain.GetHeader(h.ParentHash, parentNum)
 		if round > 0 {
 			res.pqCommitteeCurr = c.getPQCommittee(round, nil, parentHeader)
 		}
-		if c.backend != nil && ctx.MyIndex >= 0 {
-			if dkgIndex, err := c.backend.GetDKGIndex(parentNum, ctx.MyIndex); err == nil {
-				res.pqLocalNodeID = dkgIndex
-			} else {
-				log.Warn("Failed to resolve local PQ committee node ID", "height", parentNum, "myIndex", ctx.MyIndex, "err", err)
+		if c.backend != nil {
+			res.pqNodeIDByAddr = make(map[common.Address]int, len(ctx.Validators))
+			for i, v := range ctx.Validators {
+				if pk, ok := v.(*PublicKey); ok {
+					if dkgIndex, err := c.backend.GetDKGIndex(parentNum, i); err == nil {
+						res.pqNodeIDByAddr[pk.Account] = dkgIndex
+						if i == ctx.MyIndex {
+							res.pqLocalNodeID = dkgIndex
+						}
+					} else if i == ctx.MyIndex {
+						log.Warn("Failed to resolve local PQ committee node ID", "height", parentNum, "myIndex", ctx.MyIndex, "err", err)
+					}
+				}
 			}
 		}
 	}
@@ -1758,18 +1920,21 @@ func (c *DBFT) WithFetchCommitWitness(f func(hash common.Hash, verify func([]byt
 	c.fetchCommitWitness = f
 }
 
+func (c *DBFT) clearSealingState() {
+	c.sealingState = nil
+	c.sealingBlock = nil
+	c.sealingReceipts = nil
+}
+
 // WithBeacon initializes beacon protocol related channels and functions.
 func (c *DBFT) WithBeacon(beacon Beacon, syncing SyncingFn) {
 	// The channel to broadcast new blocks in beacon protocol.
 	c.scope.Track(c.blockFeed.Subscribe(beacon.BlockBroadcaster()))
 	// The callback to request a new block proposal for view change.
 	c.refreshProposal = beacon.RefreshPendingPayload
-	// The channel to receive verified blob parts from CL.
-	c.blobSub = beacon.SubscribeBlobEvents(c.blobEvents)
-	// The channel to receive verified PQ envelope sidecars from CL.
-	c.pqSidecarSub = beacon.SubscribePQSidecarEvents(c.pqSidecarEvents)
-	// The direct checker of miner working state.
-	c.syncingSub = beacon.SubscribeSyncingEvents(c.syncingEvents)
+	// Defer event feed subscriptions until Start launches eventLoop so
+	// non-mining nodes and pre-Start sync retries cannot block feed senders.
+	c.beacon = beacon
 	c.syncing = syncing
 	// The cache reader to check pending payloads and their status.
 	c.pendingCache = beacon
@@ -1787,6 +1952,7 @@ func (c *DBFT) WithZKFiles(r1cs1, r1cs2, r1cs7, pk1, pk2, pk7 string) error {
 			}
 		}
 	}
+	c.lock.Lock()
 	c.zkFiles = &zkFiles{
 		oneMsgR1CSPath:         r1cs1,
 		twoMsgR1CSPath:         r1cs2,
@@ -1795,6 +1961,7 @@ func (c *DBFT) WithZKFiles(r1cs1, r1cs2, r1cs7, pk1, pk2, pk7 string) error {
 		twoMsgProvingKeyPath:   pk2,
 		sevenMsgProvingKeyPath: pk7,
 	}
+	c.lock.Unlock()
 	return nil
 }
 
@@ -1809,6 +1976,8 @@ func (c *DBFT) postBlock(h *types.Header, state *state.StateDB) {
 		c.lastBlockHash = h.Hash()
 		c.lastBlockSealHash, _ = honestSealHash(h) // no error expected, h is verified.
 		c.lastBlockExtra = h.Extra
+		c.clearSealingState()
+		c.pinActivePQSidecars(nil)
 		err := c.initStaticPool(h, state)
 		if err != nil {
 			log.Crit("failed to initialize static pool",
@@ -1817,17 +1986,31 @@ func (c *DBFT) postBlock(h *types.Header, state *state.StateDB) {
 				"error", err)
 		}
 
-		// handle DKG
-		if c.lastIndex >= uint64(c.config.dkgEnablingHeight) {
+		// handle DKG / PQ key sync with a copied state so contract calls do not mutate staticPool's state.
+		if c.shouldRunDKG(h) {
 			c.lock.RLock()
 			ks := c.amevKeystore
 			c.lock.RUnlock()
-			err := c.handleDKG(c.dkgSnapshot, ks, h, state, false)
+			dkgState := state
+			if dkgState != nil {
+				dkgState = dkgState.Copy()
+			}
+			err := c.handleDKG(c.dkgSnapshot, ks, h, dkgState, false)
 			if err != nil {
 				log.Error("handleDKG error", "height", num, "err", err)
 			}
 		}
 	}
+}
+
+func (c *DBFT) shouldRunDKG(h *types.Header) bool {
+	if h == nil || h.Number == nil {
+		return false
+	}
+	if c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number) {
+		return true
+	}
+	return c.config.dkgEnablingHeight >= 0 && h.Number.Uint64() >= uint64(c.config.dkgEnablingHeight)
 }
 
 // Author implements consensus.Engine, returning the Ethereum address recovered
@@ -1852,7 +2035,7 @@ func (c *DBFT) ecdsaSignersForHeader(header *types.Header) ([]common.Address, []
 				return dbftutil.Extra(next.Extra).LastCommitSigners(n)
 			}
 		}
-		return nil, nil, fmt.Errorf("commit witness not found for ExtraV3 header %d (%s)", header.Number.Uint64(), header.Hash())
+		return nil, nil, fmt.Errorf("commit witness not found for ExtraV3 header %v (%s)", header.Number, header.Hash())
 	}
 	return dbftutil.Extra(header.Extra).ECDSASigners(len(c.config.StandByValidators))
 }
@@ -1867,7 +2050,11 @@ func (c *DBFT) Primary(header *types.Header) (common.Address, error) {
 	if err != nil {
 		return common.Address{}, fmt.Errorf("failed to retrieve validators addresses and signatures from header: %w", err)
 	}
-	return vals[header.Primary()], nil
+	idx := int(header.Primary())
+	if idx >= len(vals) {
+		return common.Address{}, fmt.Errorf("primary index %d out of range for %d validators", idx, len(vals))
+	}
+	return vals[idx], nil
 }
 
 // Signers returns the set of Ethereum consensus node addresses that committed the
@@ -1984,6 +2171,9 @@ func (c *DBFT) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 	}
 	if len(header.Extra) < expectedHashableExtraLen {
 		return fmt.Errorf("invalid extra hashable len: expected %d, got %d", expectedHashableExtraLen, len(header.Extra))
+	}
+	if !isSealed && !isV3Extra && len(header.Extra) != expectedHashableExtraLen {
+		return fmt.Errorf("invalid unsealed extra len: expected %d, got %d", expectedHashableExtraLen, len(header.Extra))
 	}
 	if isV3Extra {
 		if ss := extra.SignatureScheme(); ss != dbftutil.ExtraV3ECDSAScheme {
@@ -2473,10 +2663,22 @@ func (c *DBFT) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 	// for now.
 	header.Nonce = types.BlockNonce{}
 
-	// Use in-turn difficulty as a base for miner's transactions processing to skip dBFT transactions reprocessing in best
-	// case. In worse case this field will be overridden during further dBFT consensus in case of CV and state will be
-	// recalculated by dBFT based on new value.
+	// Use this validator's actual difficulty for the target height (diffInTurn if
+	// in-turn, diffNoTurn otherwise) so miner executes transactions under the exact
+	// Difficulty that dBFT will place in the header if this node becomes Primary.
 	header.Difficulty = new(big.Int).Set(diffInTurn)
+	if header.Number != nil && header.Number.Sign() > 0 && c.backend != nil {
+		c.lock.RLock()
+		signer := c.signer
+		c.lock.RUnlock()
+		if signer != (common.Address{}) {
+			if parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1); parent != nil {
+				if diff := c.calcDifficulty(signer, parent); diff != nil {
+					header.Difficulty = diff
+				}
+			}
+		}
+	}
 
 	// Set proper Extra version based on the proposal height. The rest components of
 	// Header's Extra (validators addresses / global TPKE pub and validators
@@ -2526,93 +2728,100 @@ func (c *DBFT) Authorize(signer common.Address, signFn SignerFn, amevKeystore *a
 // Start initializes last block cache, fetches fresh proposal from miner, starts
 // DBFT engine event loop and starts dBFT consensus process.
 func (c *DBFT) Start(chain ChainHeaderReader, inserter ChainInsertFn, fs FSWriter) {
-	c.wg.Add(1)
-	if c.dbftStarted.CompareAndSwap(false, true) {
-		defer c.wg.Done()
-
-		c.chain = chain
-		c.blockQueue.fs = fs
-		c.blockQueue.SetChain(chain, inserter)
-		c.staticPool = newStaticPool(c.chain)
-
-		// Start DKG task dispatcher prior to sealing proposal awaiting since new
-		// block may be discovered during awaiting which may lead to DKG-related
-		// transactions submission.
-		c.wg.Add(2)
-		go func() {
-			defer c.wg.Done()
-			c.dkgTaskExecutor()
-		}()
-		go func() {
-			defer c.wg.Done()
-			c.dkgTaskWatcher()
-		}()
-
-		// Current head of the header chain may be above the block chain, and
-		// dBFT must always be based on the latest state data (i.e. blocks), thus,
-		// retrieve current chain header to initialize context and wait until chain
-		// will recover and process blocks up to the known and most fresh header.
-		currHeader := chain.CurrentHeader()
-		c.lastIndex = currHeader.Number.Uint64()
-		c.lastTimestamp = currHeader.Time
-		c.lastBlockHash = currHeader.Hash()
-		c.lastBlockSealHash, _ = honestSealHash(currHeader) // no error is expected, currHeader is verified.
-		c.lastBlockExtra = currHeader.Extra
-
-		// Before consensus start we should wait for initial sealing proposal to be
-		// initialised by miner. Start consensus once we have new sealing work in Seal.
-		err := c.waitForNewSealingProposal(c.lastIndex+1, false)
-		if err != nil {
-			if errors.Is(err, errShutdown) {
-				return
-			}
-			log.Crit("Failed to fetch latest sealing proposal",
-				"index", c.lastIndex+1,
-				"err", err.Error())
-		}
-
-		// Manually initialize static pool and DKG snapshot in case if waitForNewSealingProposal didn't call
-		// postBlock callback. We're sure that state of the latest block is available by this moment,
-		// miner guarantees that. We can't do it earlier because blocks chain may be out of sync compared to headers
-		// chain, ref. 3721f549.
-		if c.lastIndex == currHeader.Number.Uint64() {
-			err := c.initStaticPool(currHeader, nil)
-			if err != nil {
-				log.Crit("failed to initialize static pool",
-					"height", c.lastIndex,
-					"hash", c.lastBlockHash,
-					"error", err)
-			}
-			if c.lastIndex >= uint64(c.config.dkgEnablingHeight) {
-				c.lock.RLock()
-				ks := c.amevKeystore
-				c.lock.RUnlock()
-				err := c.handleDKG(c.dkgSnapshot, ks, currHeader, nil, false)
-				if err != nil {
-					log.Error("Failed to initialize DKG snapshot",
-						"height", currHeader.Number.Uint64(),
-						"err", err.Error())
-				}
-			}
-		}
-
-		// Subscribe for minted blocks.
-		c.chainHeadSub = c.chain.SubscribeChainHeadEvent(c.chainHeadEvents)
-
-		log.Info("Starting dBFT engine",
-			"last height", c.lastIndex,
-			"last timestamp", c.lastTimestamp)
-		c.dbft.Start(c.lastTimestamp * NsInS)
-		c.updateStatus()
-
-		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			c.eventLoop()
-		}()
-	} else {
-		c.wg.Done()
+	c.lifecycleMu.Lock()
+	if c.closed.Load() || !c.dbftStarted.CompareAndSwap(false, true) {
+		c.lifecycleMu.Unlock()
+		return
 	}
+	c.wg.Add(1)
+	c.lifecycleMu.Unlock()
+	defer c.wg.Done()
+
+	c.chain = chain
+	c.blockQueue.fs = fs
+	c.blockQueue.SetChain(chain, inserter)
+	c.staticPool = newStaticPool(c.chain)
+
+	// Start DKG task dispatcher prior to sealing proposal awaiting since new
+	// block may be discovered during awaiting which may lead to DKG-related
+	// transactions submission.
+	c.wg.Add(2)
+	go func() {
+		defer c.wg.Done()
+		c.dkgTaskExecutor()
+	}()
+	go func() {
+		defer c.wg.Done()
+		c.dkgTaskWatcher()
+	}()
+
+	// Current head of the header chain may be above the block chain, and
+	// dBFT must always be based on the latest state data (i.e. blocks), thus,
+	// retrieve current chain header to initialize context and wait until chain
+	// will recover and process blocks up to the known and most fresh header.
+	currHeader := chain.CurrentHeader()
+	c.lastIndex = currHeader.Number.Uint64()
+	c.lastTimestamp = currHeader.Time
+	c.lastBlockHash = currHeader.Hash()
+	c.lastBlockSealHash, _ = honestSealHash(currHeader) // no error is expected, currHeader is verified.
+	c.lastBlockExtra = currHeader.Extra
+
+	// Before consensus start we should wait for initial sealing proposal to be
+	// initialised by miner. Start consensus once we have new sealing work in Seal.
+	err := c.waitForNewSealingProposal(c.lastIndex+1, false)
+	if err != nil {
+		if errors.Is(err, errShutdown) {
+			return
+		}
+		log.Crit("Failed to fetch latest sealing proposal",
+			"index", c.lastIndex+1,
+			"err", err.Error())
+	}
+
+	// Manually initialize static pool and DKG snapshot in case if waitForNewSealingProposal didn't call
+	// postBlock callback. We're sure that state of the latest block is available by this moment,
+	// miner guarantees that. We can't do it earlier because blocks chain may be out of sync compared to headers
+	// chain, ref. 3721f549.
+	if c.lastIndex == currHeader.Number.Uint64() {
+		err := c.initStaticPool(currHeader, nil)
+		if err != nil {
+			log.Crit("failed to initialize static pool",
+				"height", c.lastIndex,
+				"hash", c.lastBlockHash,
+				"error", err)
+		}
+		if c.shouldRunDKG(currHeader) {
+			c.lock.RLock()
+			ks := c.amevKeystore
+			c.lock.RUnlock()
+			err := c.handleDKG(c.dkgSnapshot, ks, currHeader, nil, false)
+			if err != nil {
+				log.Error("Failed to initialize DKG snapshot",
+					"height", currHeader.Number.Uint64(),
+					"err", err.Error())
+			}
+		}
+	}
+
+	// Subscribe for minted blocks and beacon events right before eventLoop starts.
+	c.chainHeadSub = c.chain.SubscribeChainHeadEvent(c.chainHeadEvents)
+	if c.beacon != nil {
+		c.blobSub = c.beacon.SubscribeBlobEvents(c.blobEvents)
+		c.pqSidecarSub = c.beacon.SubscribePQSidecarEvents(c.pqSidecarEvents)
+		c.syncingSub = c.beacon.SubscribeSyncingEvents(c.syncingEvents)
+	}
+
+	log.Info("Starting dBFT engine",
+		"last height", c.lastIndex,
+		"last timestamp", c.lastTimestamp)
+	c.dbft.Start(c.lastTimestamp * NsInS)
+	c.updateStatus()
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.eventLoop()
+	}()
 }
 
 // Seal implements consensus.Engine, attempting to create a sealed block using
@@ -2664,6 +2873,9 @@ func (c *DBFT) waitForNewSealingProposal(desiredHeight uint64, updateContext boo
 			"dBFT latest block index", c.lastIndex,
 			"sealing proposal index", b.NumberU64())
 		ltstHeader := c.chain.GetHeaderByNumber(b.NumberU64() - 1)
+		if ltstHeader == nil {
+			return fmt.Errorf("failed to get parent header at height %d for sealing proposal", b.NumberU64()-1)
+		}
 		c.postBlock(ltstHeader, nil)
 	}
 
@@ -2836,8 +3048,9 @@ events:
 		case ev := <-c.syncingEvents:
 			switch ev {
 			case false:
-				latest := c.chain.CurrentHeader()
-				c.handleChainBlock(latest, false)
+				if latest := c.chain.CurrentBlock(); latest != nil {
+					c.handleChainBlock(latest, false)
+				}
 			default:
 			}
 		}
@@ -2860,6 +3073,8 @@ events:
 		// If ChangeView has happened, we always need to wait for the new proposal
 		// from miner.
 		if newView > oldView {
+			c.clearSealingState()
+			c.pinActivePQSidecars(nil)
 			log.Info("Change view detected, waiting for new sealing task to be submitted by miner", "old view", oldView, "new view", newView)
 			// The new miner logic will not refresh the proposal automatically, thus we need to request here.
 			c.lastProposalLock.Lock()
@@ -2886,11 +3101,15 @@ events:
 		}
 	}
 	c.chainHeadSub.Unsubscribe()
-	c.blobSub.Unsubscribe()
+	if c.blobSub != nil {
+		c.blobSub.Unsubscribe()
+	}
 	if c.pqSidecarSub != nil {
 		c.pqSidecarSub.Unsubscribe()
 	}
-	c.syncingSub.Unsubscribe()
+	if c.syncingSub != nil {
+		c.syncingSub.Unsubscribe()
+	}
 	c.eventLoopRunning.Store(false)
 	log.Info("dBFT event loop stopped")
 }
@@ -2985,6 +3204,9 @@ func payloadFromMessage(ep *dbftproto.Message, getBlockExtraVersion func(*big.In
 
 func (c *DBFT) validatePayload(p *Payload) error {
 	h := c.chain.CurrentBlock().Number.Uint64()
+	if p.message.BlockIndex == 0 || p.message.BlockIndex > math.MaxUint32 || p.message.BlockIndex > h+maxFutureConsensusBlocks {
+		return fmt.Errorf("message block index %d out of allowed range (head %d)", p.message.BlockIndex, h)
+	}
 	validators, err := c.backend.GetValidatorsSortedByBlockNumber(h)
 	if err != nil {
 		return fmt.Errorf("failed to get next block validators: %w", err)
@@ -3276,16 +3498,22 @@ func EncodeSigHeader(w io.Writer, header *types.Header) {
 
 // Close implements consensus.Engine.
 func (c *DBFT) Close() error {
-	if c.dbftStarted.CompareAndSwap(true, false) {
-		log.Info("Shutting down dBFT engine")
-		close(c.quit)
-		c.wg.Wait()
-		c.status.Store(nil)
-		close(c.dkgTaskExecutorCh)
-		close(c.dkgTaskWatcherCh)
-		c.scope.Close()
-	}
-	log.Info("dBFT engine stopped")
+	c.closeOnce.Do(func() {
+		c.lifecycleMu.Lock()
+		c.closed.Store(true)
+		started := c.dbftStarted.CompareAndSwap(true, false)
+		c.lifecycleMu.Unlock()
+		if started {
+			log.Info("Shutting down dBFT engine")
+			close(c.quit)
+			c.wg.Wait()
+			c.status.Store(nil)
+			close(c.dkgTaskExecutorCh)
+			close(c.dkgTaskWatcherCh)
+			c.scope.Close()
+		}
+		log.Info("dBFT engine stopped")
+	})
 	return nil
 }
 
