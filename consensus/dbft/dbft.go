@@ -1994,7 +1994,7 @@ func (c *DBFT) ecdsaSignersForHeader(header *types.Header) ([]common.Address, []
 				return dbftutil.Extra(next.Extra).LastCommitSigners(n)
 			}
 		}
-		return nil, nil, fmt.Errorf("commit witness not found for ExtraV3 header %d (%s)", header.Number.Uint64(), header.Hash())
+		return nil, nil, fmt.Errorf("commit witness not found for ExtraV3 header %v (%s)", header.Number, header.Hash())
 	}
 	return dbftutil.Extra(header.Extra).ECDSASigners(len(c.config.StandByValidators))
 }
@@ -2009,7 +2009,11 @@ func (c *DBFT) Primary(header *types.Header) (common.Address, error) {
 	if err != nil {
 		return common.Address{}, fmt.Errorf("failed to retrieve validators addresses and signatures from header: %w", err)
 	}
-	return vals[header.Primary()], nil
+	idx := int(header.Primary())
+	if idx >= len(vals) {
+		return common.Address{}, fmt.Errorf("primary index %d out of range for %d validators", idx, len(vals))
+	}
+	return vals[idx], nil
 }
 
 // Signers returns the set of Ethereum consensus node addresses that committed the
