@@ -354,9 +354,9 @@ func TestGeneratePQEncryptedTx(t *testing.T) {
 	require.NoError(t, err)
 
 	// Sign eth_uploadPQEnvelope pre-auth digest with node0's ECDSA key.
-	authSig, err := ks.SignHash(acc, PQUploadAuthDigest(targetEp, sidecarHash).Bytes())
+	authSig, err := ks.SignHash(acc, PQUploadAuthDigest(chainID, targetEp, sidecarHash).Bytes())
 	require.NoError(t, err)
-	require.NoError(t, VerifyPQUploadAuthSig(acc.Address, targetEp, sidecarHash, authSig))
+	require.NoError(t, VerifyPQUploadAuthSig(acc.Address, chainID, targetEp, sidecarHash, authSig))
 
 	// Locally verify the 168-bit MPCitH-VE proof.
 	parsedEnv, cache, verifiedHash, err := PQVerifySidecar(committee, rawSidecar, envCtx)
