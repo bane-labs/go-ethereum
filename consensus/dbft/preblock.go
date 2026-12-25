@@ -2,6 +2,7 @@ package dbft
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/antimev"
@@ -41,11 +42,12 @@ type PreBlock struct {
 	dkgRound uint32
 
 	// Post-quantum Anti-MEV context (active starting from NeoXPQAMEVBlock).
-	isPQ            bool
-	pqCommitteeCurr *pqtpke.CommitteePublicKey
-	pqLocalNodeID   int
-	getPQSidecar    func(common.Hash) (*antimev.PQSidecarEntry, bool)
-	txSigner        types.Signer
+	isPQ             bool
+	pqCommitteeCurr  *pqtpke.CommitteePublicKey
+	pqLocalNodeID    int
+	getPQSidecar     func(common.Hash) (*antimev.PQSidecarEntry, bool)
+	txSigner         types.Signer
+	missingPQSidecar bool
 
 	// finalTransactions is the cached final list of transactions formed after TPKE/PQ
 	// decryption of Envelopes content. This list includes both simple standard and
@@ -215,18 +217,22 @@ func (b *PreBlock) SetTransactions(txx []*types.Transaction) {
 	b.transactions = txx
 	if b.isPQ {
 		var envelopes []envelopeDataV2
+		b.missingPQSidecar = false
 		if b.dkgRound > 0 && b.pqCommitteeCurr != nil {
 			for i, tx := range txx {
 				if !antimev.IsEnvelopeV2(tx) || b.txSigner == nil {
 					continue
 				}
-				d, err := decodeEnvelopeDataV2(tx, b.txSigner, b.getPQSidecar)
-				if err != nil {
-					// Missing sidecar or malformed V2 envelope; leave as fallback to GovReward.
+				hdr, err := antimev.DecodeEnvelopeV2(tx)
+				if err != nil || hdr.Epoch != b.dkgRound {
+					// Malformed or cross-epoch V2 envelopes deterministically fall back to GovReward.
 					continue
 				}
-				if d.header.Epoch != b.dkgRound {
-					// Only current-round PQ envelopes are decrypted; cross-epoch envelopes fall back to GovReward.
+				d, err := decodeEnvelopeDataV2(tx, b.txSigner, b.getPQSidecar)
+				if err != nil {
+					if errors.Is(err, antimev.ErrPQSidecarNotFound) {
+						b.missingPQSidecar = true
+					}
 					continue
 				}
 				d.index = i

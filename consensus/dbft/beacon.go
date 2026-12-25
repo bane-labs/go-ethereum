@@ -18,6 +18,7 @@ type Beacon interface {
 	HasPQSidecars(hashes []common.Hash) bool
 	GetPQSidecar(hash common.Hash) (*antimev.PQSidecarEntry, bool)
 	RemovePQSidecars(hashes []common.Hash)
+	PinPQSidecars(hashes []common.Hash)
 }
 
 type beaconCache interface {
@@ -25,4 +26,5 @@ type beaconCache interface {
 	HasPQSidecars(hashes []common.Hash) bool
 	GetPQSidecar(hash common.Hash) (*antimev.PQSidecarEntry, bool)
 	RemovePQSidecars(hashes []common.Hash)
+	PinPQSidecars(hashes []common.Hash)
 }

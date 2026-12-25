@@ -265,6 +265,14 @@ func (c *DBFT) cleanupConfirmedPQSidecars(hashes []common.Hash) {
 	c.pendingCache.RemovePQSidecars(hashes)
 }
 
+// pinActivePQSidecars pins sidecars referenced by the active proposal against TTL/LRU eviction.
+func (c *DBFT) pinActivePQSidecars(txs []*types.Transaction) {
+	if c.pendingCache == nil {
+		return
+	}
+	c.pendingCache.PinPQSidecars(collectPQSidecarHashes(txs))
+}
+
 // pqDecryptPreBlock aggregates 896-byte V2 PQ decryption shares collected in
 // PreCommitPayloads and decrypts all current-round V2 PQ envelopes in
 // pre.envelopesV2 using pre-verified VerifiedEnvelopeCache (0ms re-verification)

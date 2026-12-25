@@ -23,6 +23,7 @@ const (
 
 var (
 	ErrPQSidecarAccountQuotaExceeded = errors.New("PQ sidecar per-account quota exceeded")
+	ErrPQSidecarPoolFull             = errors.New("PQ sidecar pool is full")
 	ErrPQSidecarNotFound             = errors.New("PQ sidecar not found")
 	ErrPQSidecarContextMismatch      = errors.New("PQ sidecar context mismatch")
 )
@@ -52,6 +53,7 @@ type PQSidecarPool struct {
 	lru           *list.List
 	bySender      map[common.Address]map[common.Hash]struct{}
 	inFlight      map[common.Address]int
+	pinned        map[common.Hash]struct{}
 	now           func() time.Time
 }
 
@@ -74,6 +76,7 @@ func NewPQSidecarPool(maxEntries, maxPerAccount int, ttl time.Duration) *PQSidec
 		lru:           list.New(),
 		bySender:      make(map[common.Address]map[common.Hash]struct{}),
 		inFlight:      make(map[common.Address]int),
+		pinned:        make(map[common.Hash]struct{}),
 		now:           time.Now,
 	}
 }
@@ -122,7 +125,30 @@ func (p *PQSidecarPool) ReserveAccount(sender common.Address) (func(), bool) {
 	}, true
 }
 
-// Has returns true if hash is present in the pool and not expired.
+// SetPinned replaces the set of consensus-pinned sidecar hashes that are exempt
+// from TTL expiration and LRU eviction while referenced by an active proposal.
+func (p *PQSidecarPool) SetPinned(hashes []common.Hash) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(hashes) == 0 {
+		clear(p.pinned)
+		return
+	}
+	next := make(map[common.Hash]struct{}, len(hashes))
+	for _, h := range hashes {
+		if h != (common.Hash{}) {
+			next[h] = struct{}{}
+		}
+	}
+	p.pinned = next
+}
+
+func (p *PQSidecarPool) isPinnedLocked(hash common.Hash) bool {
+	_, ok := p.pinned[hash]
+	return ok
+}
+
+// Has returns true if hash is present in the pool and not expired (or pinned).
 func (p *PQSidecarPool) Has(hash common.Hash) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -130,11 +156,14 @@ func (p *PQSidecarPool) Has(hash common.Hash) bool {
 	if !ok {
 		return false
 	}
+	if p.isPinnedLocked(hash) {
+		return true
+	}
 	entry := el.Value.(*PQSidecarEntry)
 	return p.now().Sub(entry.AddedAt) <= p.ttl
 }
 
-// Get retrieves a non-expired PQSidecarEntry by hash and marks it recently used.
+// Get retrieves a non-expired (or pinned) PQSidecarEntry by hash and marks it recently used.
 func (p *PQSidecarPool) Get(hash common.Hash) (*PQSidecarEntry, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -143,7 +172,7 @@ func (p *PQSidecarPool) Get(hash common.Hash) (*PQSidecarEntry, bool) {
 		return nil, false
 	}
 	entry := el.Value.(*PQSidecarEntry)
-	if p.now().Sub(entry.AddedAt) > p.ttl {
+	if !p.isPinnedLocked(hash) && p.now().Sub(entry.AddedAt) > p.ttl {
 		p.removeElementLocked(el)
 		return nil, false
 	}
@@ -173,11 +202,17 @@ func (p *PQSidecarPool) Add(entry *PQSidecarEntry) error {
 		}
 	}
 	for len(p.entries) >= p.maxEntries {
-		back := p.lru.Back()
-		if back == nil {
-			break
+		evicted := false
+		for el := p.lru.Back(); el != nil; el = el.Prev() {
+			if !p.isPinnedLocked(el.Value.(*PQSidecarEntry).Hash) {
+				p.removeElementLocked(el)
+				evicted = true
+				break
+			}
 		}
-		p.removeElementLocked(back)
+		if !evicted {
+			return ErrPQSidecarPoolFull
+		}
 	}
 
 	cp := *entry
@@ -248,7 +283,7 @@ func (p *PQSidecarPool) purgeExpiredLocked(now time.Time) int {
 	for el := p.lru.Back(); el != nil; {
 		prev := el.Prev()
 		entry := el.Value.(*PQSidecarEntry)
-		if now.Sub(entry.AddedAt) > p.ttl {
+		if !p.isPinnedLocked(entry.Hash) && now.Sub(entry.AddedAt) > p.ttl {
 			p.removeElementLocked(el)
 			removed++
 		}
@@ -261,6 +296,7 @@ func (p *PQSidecarPool) removeElementLocked(el *list.Element) {
 	entry := el.Value.(*PQSidecarEntry)
 	p.lru.Remove(el)
 	delete(p.entries, entry.Hash)
+	delete(p.pinned, entry.Hash)
 	if entry.Sender != (common.Address{}) {
 		if set, ok := p.bySender[entry.Sender]; ok {
 			delete(set, entry.Hash)

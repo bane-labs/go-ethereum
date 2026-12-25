@@ -835,6 +835,9 @@ func (c *DBFT) newPrepareRequestCb(ts uint64, nonce uint64, txs []*types.Transac
 	}
 	req.ParentExtra = c.lastBlockExtra
 	req.Txs = txs
+	if c.chain.Config().IsNeoXPQAMEV(header.Number) {
+		c.pinActivePQSidecars(dbftBlock.transactions)
+	}
 
 	return req
 }
@@ -1063,6 +1066,11 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 	// transactions via internal mechanism in this consensus view).
 	c.sealingTransactions = nil
 
+	// Pin sidecars referenced by this proposal so TTL/LRU cannot evict them mid-round.
+	if c.chain.Config().IsNeoXPQAMEV(req.SealingProposal.Number) {
+		c.pinActivePQSidecars(req.Txs)
+	}
+
 	// Fill in internal prepareRequest fields.
 	c.processMissingTransactions(req)
 	return nil
@@ -1122,6 +1130,11 @@ func (c *DBFT) verifyPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction]
 		log.Warn("proposed PreBlock has small timestamp",
 			"ts", dbftBlock.header.Time,
 			"last", c.lastTimestamp)
+		return false
+	}
+	if dbftBlock.missingPQSidecar {
+		log.Warn("proposed PreBlock is missing required current-epoch PQ sidecar",
+			"number", dbftBlock.header.Number)
 		return false
 	}
 	ethBlock := dbftBlock.ToEthBlock()
@@ -1833,6 +1846,7 @@ func (c *DBFT) postBlock(h *types.Header, state *state.StateDB) {
 		c.lastBlockHash = h.Hash()
 		c.lastBlockSealHash, _ = honestSealHash(h) // no error expected, h is verified.
 		c.lastBlockExtra = h.Extra
+		c.pinActivePQSidecars(nil)
 		err := c.initStaticPool(h, state)
 		if err != nil {
 			log.Crit("failed to initialize static pool",
@@ -2901,6 +2915,7 @@ events:
 		// If ChangeView has happened, we always need to wait for the new proposal
 		// from miner.
 		if newView > oldView {
+			c.pinActivePQSidecars(nil)
 			log.Info("Change view detected, waiting for new sealing task to be submitted by miner", "old view", oldView, "new view", newView)
 			// The new miner logic will not refresh the proposal automatically, thus we need to request here.
 			c.lastProposalLock.Lock()
