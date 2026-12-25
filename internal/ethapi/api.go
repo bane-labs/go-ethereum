@@ -1954,7 +1954,11 @@ func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction) (c
 	}
 
 	// If the transaction is an antimev envelope, then return the declared transaction hash instead of its own.
-	if antimev.IsEnvelope(tx) {
+	var headNum *big.Int
+	if head := b.CurrentBlock(); head != nil {
+		headNum = head.Number
+	}
+	if antimev.IsEnvelopeForHeight(b.ChainConfig(), headNum, tx) {
 		return antimev.GetEncryptedHash(tx), nil
 	} else {
 		return tx.Hash(), nil
