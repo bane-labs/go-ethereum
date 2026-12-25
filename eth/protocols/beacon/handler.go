@@ -99,15 +99,20 @@ var beacon3 = map[uint64]msgHandler{
 }
 
 var beacon4 = map[uint64]msgHandler{
-	NewBlockHashesMsg:  handleNewBlockhashes,
-	NewBlockMsg:        handleNewBlock,
-	NewBlobsRootMsg:    handleNewBlobsRoot,
-	GetBlobsMsg:        handleGetBlobs,
-	BlobsMsg:           handleBlobs,
-	GetBatchBlobsMsg:   handleGetBatchBlobs,
-	BatchBlobsMsg:      handleBatchBlobs,
-	GetPendingBlobsMsg: handleGetPendingBlobs,
-	PendingBlobsMsg:    handlePendingBlobs,
+	NewBlockHashesMsg:       handleNewBlockhashes,
+	NewBlockMsg:             handleNewBlock,
+	NewBlobsRootMsg:         handleNewBlobsRoot,
+	GetBlobsMsg:             handleGetBlobs,
+	BlobsMsg:                handleBlobs,
+	GetBatchBlobsMsg:        handleGetBatchBlobs,
+	BatchBlobsMsg:           handleBatchBlobs,
+	GetPendingBlobsMsg:      handleGetPendingBlobs,
+	PendingBlobsMsg:         handlePendingBlobs,
+	NewPQSidecarHashesMsg:   handleNewPQSidecarHashes,
+	GetPendingPQSidecarsMsg: handleGetPendingPQSidecars,
+	PendingPQSidecarsMsg:    handlePendingPQSidecars,
+	GetCommitWitnessMsg:     handleGetCommitWitness,
+	CommitWitnessMsg:        handleCommitWitness,
 }
 
 // handleMessage is invoked whenever an inbound message is received from a

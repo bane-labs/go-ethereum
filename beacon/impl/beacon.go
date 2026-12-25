@@ -4,12 +4,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/beacon/impl/fetcher"
 	"github.com/ethereum/go-ethereum/beacon/impl/miner"
 	"github.com/ethereum/go-ethereum/beacon/impl/synchronizer"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/consensus/dbft/light"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -35,10 +38,10 @@ type Beacon struct {
 // New creates a mock beacon client with basic mining functionality. It supports customized
 // fork choice rules and transaction filtering for messages from P2P beacon protocol.
 func New(eth miner.Backend, downloader miner.Downloader, rpc *rpc.Client, coinbase common.Address,
-	shouldPreserve miner.ShouldPreserveFn, blobFilter miner.BlobFilterFn) *Beacon {
+	shouldPreserve miner.ShouldPreserveFn, blobFilter miner.BlobFilterFn, pqSidecarFilter miner.PQSidecarFilterFn) *Beacon {
 	b := &Beacon{
 		chain:   eth.BlockChain(),
-		miner:   miner.New(eth, downloader, rpc, coinbase, shouldPreserve, blobFilter),
+		miner:   miner.New(eth, downloader, rpc, coinbase, shouldPreserve, blobFilter, pqSidecarFilter),
 		blockCh: make(chan *types.Block),
 	}
 	return b
@@ -57,6 +60,29 @@ func (b *Beacon) StartSynchronizer(lightSync synchronizer.LightSyncFn) {
 	b.synchronizer.Start()
 }
 
+type commitWitnessEngine interface {
+	VerifyCommitWitness(chain consensus.ChainHeaderReader, header *types.Header, witness []byte) error
+	SaveCommitWitness(hash common.Hash, witness []byte)
+}
+
+// verifyAndSaveCommitWitness verifies an ExtraV3 block's off-header CommitWitness
+// (requiring it to be present and valid) and persists it for future LastCommit use.
+func (b *Beacon) verifyAndSaveCommitWitness(block *types.Block) error {
+	header := block.Header()
+	if !dbftutil.IsExtraV3(header.Extra) {
+		return nil
+	}
+	eng, ok := b.chain.Engine().(commitWitnessEngine)
+	if !ok {
+		return nil
+	}
+	if err := eng.VerifyCommitWitness(b.chain, header, block.CommitWitness()); err != nil {
+		return err
+	}
+	eng.SaveCommitWitness(block.Hash(), block.CommitWitness())
+	return nil
+}
+
 // StartBlockFetcher enables the block fetching functionality of the beacon client.
 // This is also a part of initialization, to connect to the protocol layer.
 func (b *Beacon) StartBlockFetcher(broadcastBlock fetcher.BlockBroadcasterFn, dropPeer fetcher.PeerDropFn,
@@ -67,6 +93,7 @@ func (b *Beacon) StartBlockFetcher(broadcastBlock fetcher.BlockBroadcasterFn, dr
 		VerifyHeader: func(header *types.Header) error {
 			return b.chain.Engine().VerifyHeader(b.chain, header)
 		},
+		VerifyCommitWitness: b.verifyAndSaveCommitWitness,
 		ChainHeight: func() uint64 {
 			return b.chain.CurrentBlock().Number.Uint64()
 		},
@@ -136,22 +163,22 @@ func (b *Beacon) InformNewBlock(block *types.Block) error {
 	if b.synchronizer == nil {
 		return b.InsertBlock(block)
 	}
-	// Synchronizer only send supposed finalized block as latest block to EL, so that
-	// prevent reorg signals. The current EL will restart sync if there's a reorg.
-	err := b.synchronizer.NotifyNewHead(block)
-	if err != nil {
-		return err
-	}
-	// So if the EL reached the finalized number, then we need another signal to insert
-	// the final block and ends the sync.
+	// When the parent is already on our local chain, verify header and ExtraV3
+	// CommitWitness BEFORE notifying the synchronizer so a spoofed tip cannot
+	// pollute synchronizer.latestHead.
 	if block.ParentHash() == b.chain.CurrentBlock().Hash() {
-		err := b.chain.Engine().VerifyHeader(b.chain, block.Header())
-		if err != nil {
+		if err := b.chain.Engine().VerifyHeader(b.chain, block.Header()); err != nil {
+			return err
+		}
+		if err := b.verifyAndSaveCommitWitness(block); err != nil {
+			return err
+		}
+		if err := b.synchronizer.NotifyNewHead(block); err != nil {
 			return err
 		}
 		return b.miner.DispatchBlock(block, true)
 	}
-	return nil
+	return b.synchronizer.NotifyNewHead(block)
 }
 
 // Mining returns whether the beacon client is mining.
@@ -218,6 +245,54 @@ func (b *Beacon) NotifyBlobs(bundle *engine.BlobsBundle) {
 // This is useful for BFT consensus to listen on missing blob responses.
 func (b *Beacon) SubscribeBlobEvents(ch chan<- []common.Hash) event.Subscription {
 	return b.miner.SubscribeBlobEvents(ch)
+}
+
+// HasPQSidecar checks if the beacon client has the given PQ envelope sidecar cached.
+func (b *Beacon) HasPQSidecar(hash common.Hash) bool {
+	return b.miner.HasPQSidecar(hash)
+}
+
+// HasPQSidecars checks if the beacon client has all the given PQ envelope sidecars cached.
+func (b *Beacon) HasPQSidecars(hashes []common.Hash) bool {
+	return b.miner.HasPQSidecars(hashes)
+}
+
+// GetPQSidecar returns a verified PQ envelope sidecar from the beacon client's cache.
+func (b *Beacon) GetPQSidecar(hash common.Hash) (*antimev.PQSidecarEntry, bool) {
+	return b.miner.GetPQSidecar(hash)
+}
+
+// CanAcceptPQSidecarAccount checks the per-account unmined PQ sidecar quota.
+func (b *Beacon) CanAcceptPQSidecarAccount(sender common.Address) bool {
+	return b.miner.CanAcceptPQSidecarAccount(sender)
+}
+
+// ReservePQSidecarAccount atomically reserves an in-flight per-account quota
+// slot prior to MPCitH-VE proof verification.
+func (b *Beacon) ReservePQSidecarAccount(sender common.Address) (func(), bool) {
+	return b.miner.ReservePQSidecarAccount(sender)
+}
+
+// NotifyPQSidecar stores a verified PQ envelope sidecar (e.g. from RPC upload)
+// and notifies consensus subscribers waiting for it.
+func (b *Beacon) NotifyPQSidecar(entry *antimev.PQSidecarEntry) error {
+	return b.miner.NotifyPQSidecar(entry)
+}
+
+// NotifyPQSidecars stores verified PQ envelope sidecars received from beacon P2P peers
+// and returns the hashes that were newly added.
+func (b *Beacon) NotifyPQSidecars(entries []*antimev.PQSidecarEntry) []common.Hash {
+	return b.miner.NotifyPQSidecars(entries)
+}
+
+// RemovePQSidecars evicts confirmed PQ envelope sidecars from the cache.
+func (b *Beacon) RemovePQSidecars(hashes []common.Hash) {
+	b.miner.RemovePQSidecars(hashes)
+}
+
+// SubscribePQSidecarEvents subscribes to PQ sidecar availability events from the miner.
+func (b *Beacon) SubscribePQSidecarEvents(ch chan<- []common.Hash) event.Subscription {
+	return b.miner.SubscribePQSidecarEvents(ch)
 }
 
 // Close closes the beacon client service.

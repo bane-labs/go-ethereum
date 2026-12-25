@@ -54,7 +54,7 @@ func TestRecoverMessage_RLP(t *testing.T) {
 		PreCommitPayloads: []*preCommitCompact{{
 			ViewNumber:       1,
 			ValidatorIndex:   2,
-			Data:             []byte{1, 2, 3},
+			Data:             encodeSharesV1(nil, nil),
 			InvocationScript: []byte{3, 4, 5},
 		}},
 		CommitPayloads:     []*commitCompact{{ViewNumber: 1, ValidatorIndex: 1, Signature: sign, InvocationScript: []byte{1, 2, 3, 4, 5}}},

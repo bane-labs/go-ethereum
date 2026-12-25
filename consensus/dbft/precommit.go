@@ -1,11 +1,15 @@
 package dbft
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
 
+	"github.com/ethereum/go-ethereum/antimev"
+	"github.com/ethereum/go-ethereum/crypto/pqtpke"
 	"github.com/ethereum/go-ethereum/crypto/tpke"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/nspcc-dev/dbft"
 )
@@ -17,6 +21,23 @@ import (
 // and may be accepted only at preCommit decoding level.
 const maxDecryptionSharesPerBlock = 1000
 
+// pqPreCommitMagic is the 4-byte version header identifying V2 post-quantum
+// decryption share payloads in PreCommit messages. Because its little-endian uint32
+// interpretation (0x32565150 = 844,517,712) exceeds maxDecryptionSharesPerBlock (1000),
+// it can never collide with legacy V1 BLS share payloads.
+var pqPreCommitMagic = []byte{'P', 'Q', 'V', '2'}
+
+// preCommitSharesV1 holds decoded legacy V1 BLS12-381 decryption shares.
+type preCommitSharesV1 struct {
+	curr []*tpke.DecryptionShare
+	prev []*tpke.DecryptionShare
+}
+
+// preCommitSharesV2 holds decoded V2 post-quantum 896-byte decryption share payloads.
+type preCommitSharesV2 struct {
+	curr [][pqtpke.VerifiableDecryptionShareBytes]byte
+}
+
 // preCommit represents dBFT PreCommit message.
 type preCommit struct {
 	// dataExt is a serialized set of shares ordered by the same way as Envelope
@@ -24,10 +45,11 @@ type preCommit struct {
 	// of the way how preCommits are created/received by node.
 	dataExt []byte
 
-	// cached indicates whether shares content is decoded from dataExt.
-	cached     bool
-	sharesCurr []*tpke.DecryptionShare
-	sharesPrev []*tpke.DecryptionShare
+	// cached indicates whether shares content has been decoded from dataExt into
+	// either sharesV1 (legacy BLS) or sharesV2 (post-quantum).
+	cached   bool
+	sharesV1 *preCommitSharesV1
+	sharesV2 *preCommitSharesV2
 }
 
 // preCommitAux is an auxiliary structure used for preCommit RLP encoding.
@@ -40,6 +62,14 @@ var _ dbft.PreCommit = (*preCommit)(nil)
 // Data implements the payload.PreCommit interface.
 func (p *preCommit) Data() []byte {
 	return p.dataExt
+}
+
+// Version returns the Envelope version carried by this preCommit payload.
+func (m *preCommit) Version() antimev.EnvelopeVersion {
+	if hasPQSharesPrefix(m.dataExt) {
+		return antimev.EnvelopeVersionV2
+	}
+	return antimev.EnvelopeVersionV1
 }
 
 // EncodeRLP serializes preCommit as RLP.
@@ -60,31 +90,101 @@ func (m *preCommit) DecodeRLP(s *rlp.Stream) error {
 	}
 
 	m.dataExt = aux.DataExt
-	m.sharesCurr, m.sharesPrev, err = decodeShares(m.dataExt)
-	if err != nil {
-		return fmt.Errorf("failed to decode shares: %w", err)
+	if err = m.decodeCached(); err != nil {
+		return err
 	}
-	m.cached = true
-
 	return nil
 }
 
-// Shares returns the slice of tpke.DecryptionShare that preCommit carries.
-func (m *preCommit) Shares() ([]*tpke.DecryptionShare, []*tpke.DecryptionShare) {
-	if !m.cached {
-		var err error
-		m.sharesCurr, m.sharesPrev, err = decodeShares(m.dataExt)
+func (m *preCommit) decodeCached() error {
+	if hasPQSharesPrefix(m.dataExt) {
+		curr, err := decodeSharesV2(m.dataExt)
 		if err != nil {
-			panic(fmt.Errorf("bug: invalid locally constructed shares: %w", err))
+			return fmt.Errorf("failed to decode V2 PQ shares: %w", err)
 		}
-		m.cached = true
+		m.sharesV1 = nil
+		m.sharesV2 = &preCommitSharesV2{curr: curr}
+	} else {
+		curr, prev, err := decodeSharesV1(m.dataExt)
+		if err != nil {
+			return fmt.Errorf("failed to decode V1 shares: %w", err)
+		}
+		m.sharesV1 = &preCommitSharesV1{curr: curr, prev: prev}
+		m.sharesV2 = nil
 	}
-	return m.sharesCurr, m.sharesPrev
+	m.cached = true
+	return nil
 }
 
-// encodeShares encodes the slice of tpke.DecryptionShare in the same way as it's
-// required by preCommit serialization rules.
-func encodeShares(sharesCurr []*tpke.DecryptionShare, sharesPrev []*tpke.DecryptionShare) []byte {
+func (m *preCommit) ensureDecoded() {
+	if !m.cached {
+		if err := m.decodeCached(); err != nil {
+			log.Error("failed to decode preCommit shares", "err", err)
+		}
+	}
+}
+
+// SharesV1 returns the legacy V1 BLS tpke.DecryptionShare slices carried by preCommit.
+func (m *preCommit) SharesV1() ([]*tpke.DecryptionShare, []*tpke.DecryptionShare) {
+	m.ensureDecoded()
+	if m.sharesV1 == nil {
+		return nil, nil
+	}
+	return m.sharesV1.curr, m.sharesV1.prev
+}
+
+// SharesV2 returns the V2 post-quantum 896-byte decryption share payloads carried by preCommit.
+func (m *preCommit) SharesV2() [][pqtpke.VerifiableDecryptionShareBytes]byte {
+	m.ensureDecoded()
+	if m.sharesV2 == nil {
+		return nil
+	}
+	return m.sharesV2.curr
+}
+
+func hasPQSharesPrefix(data []byte) bool {
+	return len(data) >= len(pqPreCommitMagic) && bytes.Equal(data[:len(pqPreCommitMagic)], pqPreCommitMagic)
+}
+
+// encodeSharesV2 encodes fixed 896-byte V2 PQ decryption shares with the "PQV2" header:
+// "PQV2" (4B) | nCurr (4B LE) | sharesCurr (nCurr * 896B).
+func encodeSharesV2(sharesCurr [][pqtpke.VerifiableDecryptionShareBytes]byte) []byte {
+	const headerLen = 4 + 4
+	res := make([]byte, headerLen, headerLen+pqtpke.VerifiableDecryptionShareBytes*len(sharesCurr))
+	copy(res[0:4], pqPreCommitMagic)
+	binary.LittleEndian.PutUint32(res[4:8], uint32(len(sharesCurr)))
+	for i := range sharesCurr {
+		res = append(res, sharesCurr[i][:]...)
+	}
+	return res
+}
+
+// decodeSharesV2 decodes V2 post-quantum decryption share payloads from a PreCommit DataExt slice.
+func decodeSharesV2(data []byte) ([][pqtpke.VerifiableDecryptionShareBytes]byte, error) {
+	const headerLen = 8
+	if len(data) < headerLen || !hasPQSharesPrefix(data) {
+		return nil, fmt.Errorf("invalid V2 PQ shares header: len %d", len(data))
+	}
+	nCurr := binary.LittleEndian.Uint32(data[4:8])
+	if uint64(nCurr) > maxDecryptionSharesPerBlock {
+		return nil, fmt.Errorf("too many V2 PQ shares: got %d, allowed %d at max", nCurr, maxDecryptionSharesPerBlock)
+	}
+	expectedLen := headerLen + int(nCurr)*pqtpke.VerifiableDecryptionShareBytes
+	if len(data) != expectedLen {
+		return nil, fmt.Errorf("V2 PQ shares slice has invalid length: expected %d, got %d", expectedLen, len(data))
+	}
+
+	curr := make([][pqtpke.VerifiableDecryptionShareBytes]byte, nCurr)
+	off := headerLen
+	for i := range curr {
+		copy(curr[i][:], data[off:off+pqtpke.VerifiableDecryptionShareBytes])
+		off += pqtpke.VerifiableDecryptionShareBytes
+	}
+	return curr, nil
+}
+
+// encodeSharesV1 encodes legacy V1 tpke.DecryptionShare slices for preCommit serialization.
+func encodeSharesV1(sharesCurr []*tpke.DecryptionShare, sharesPrev []*tpke.DecryptionShare) []byte {
 	var res = make([]byte, 4*2, 4*2+tpke.DecryptionShareSize*(len(sharesCurr)+len(sharesPrev)))
 	binary.LittleEndian.PutUint32(res, uint32(len(sharesCurr)))
 	binary.LittleEndian.PutUint32(res[4:], uint32(len(sharesPrev)))
@@ -97,9 +197,8 @@ func encodeShares(sharesCurr []*tpke.DecryptionShare, sharesPrev []*tpke.Decrypt
 	return res
 }
 
-// decodeShares decodes the list of tpke.DecryptionShare from the provided
-// data following preCommit serialization rules.
-func decodeShares(data []byte) ([]*tpke.DecryptionShare, []*tpke.DecryptionShare, error) {
+// decodeSharesV1 decodes legacy V1 tpke.DecryptionShare slices from a preCommit DataExt slice.
+func decodeSharesV1(data []byte) ([]*tpke.DecryptionShare, []*tpke.DecryptionShare, error) {
 	offset := 8
 	if len(data) < offset {
 		return nil, nil, fmt.Errorf("shares slice is too short: expected at least %d bytes, got %d", offset, len(data))

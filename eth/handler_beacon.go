@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
@@ -44,6 +47,10 @@ const (
 
 	// maxBlobsServe is the maximum number of cached blobs to serve.
 	maxBlobsServe = 32
+
+	// maxPQSidecarsServe is the maximum number of cached PQ sidecars to serve or
+	// request in a single BEACON4 message.
+	maxPQSidecarsServe = 16
 )
 
 // beaconHandler implements the eth.Backend interface to handle the various network
@@ -98,6 +105,18 @@ func (h *beaconHandler) Handle(peer *beacon.Peer, packet beacon.Packet) error {
 	case *beacon.PendingBlobsPacket:
 		return h.handlePendingBlobs(peer, packet)
 
+	case *beacon.NewPQSidecarHashesPacket:
+		return h.handleNewPQSidecarHashes(peer, packet)
+
+	case *beacon.GetPendingPQSidecarsPacket:
+		return h.handleGetPendingPQSidecarsPacket(peer, packet)
+
+	case *beacon.PendingPQSidecarsPacket:
+		return h.handlePendingPQSidecars(peer, packet)
+
+	case *beacon.GetCommitWitnessPacket:
+		return h.handleGetCommitWitnessPacket(peer, packet)
+
 	default:
 		return fmt.Errorf("unexpected beacon packet type: %T", packet)
 	}
@@ -131,6 +150,11 @@ func (h *beaconHandler) handleBlockBroadcast(peer *beacon.Peer, packet *beacon.N
 	block := packet.Block
 	if block.Header().BlockAccessListHash != nil {
 		block = block.WithAccessListUnsafe(packet.AccessList)
+	}
+	if len(packet.CommitWitness) > 0 {
+		block = block.WithCommitWitness(packet.CommitWitness)
+	} else if h.chain.Config().IsNeoXPQAMEV(block.Number()) && peer.Version() >= beacon.BEACON4 {
+		return fmt.Errorf("missing CommitWitness for ExtraV3 block %d (%s)", block.NumberU64(), block.Hash())
 	}
 	td := packet.TD
 
@@ -499,4 +523,115 @@ func (h *beaconHandler) handlePendingBlobs(peer *beacon.Peer, packet *beacon.Pen
 	}
 	h.beacon.NotifyBlobs(&bundle)
 	return nil
+}
+
+func (h *beaconHandler) handleNewPQSidecarHashes(peer *beacon.Peer, packet *beacon.NewPQSidecarHashesPacket) error {
+	if h.beacon == nil || len(*packet) == 0 {
+		return nil
+	}
+	missing := make([]common.Hash, 0, min(len(*packet), maxPQSidecarsServe))
+	seen := make(map[common.Hash]struct{}, min(len(*packet), maxPQSidecarsServe))
+	for _, hash := range *packet {
+		if len(missing) >= maxPQSidecarsServe {
+			break
+		}
+		if _, dup := seen[hash]; dup {
+			continue
+		}
+		seen[hash] = struct{}{}
+		if !h.beacon.HasPQSidecar(hash) {
+			missing = append(missing, hash)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return peer.RequestPendingPQSidecars(missing)
+}
+
+func (h *beaconHandler) handleGetPendingPQSidecarsPacket(peer *beacon.Peer, packet *beacon.GetPendingPQSidecarsPacket) error {
+	var (
+		bytes    int
+		lookups  int
+		sidecars []*beacon.PendingPQSidecar
+		seen     = make(map[common.Hash]struct{}, min(len(packet.GetPendingPQSidecarsRequest), maxPQSidecarsServe))
+	)
+	if h.beacon != nil {
+		for _, hash := range packet.GetPendingPQSidecarsRequest {
+			if bytes >= softResponseLimit || len(sidecars) >= maxPQSidecarsServe || lookups >= 2*maxPQSidecarsServe {
+				break
+			}
+			if _, dup := seen[hash]; dup {
+				continue
+			}
+			seen[hash] = struct{}{}
+			lookups++
+			entry, ok := h.beacon.GetPQSidecar(hash)
+			if !ok || entry == nil {
+				continue
+			}
+			ctxBytes := entry.Context.Bytes()
+			sidecars = append(sidecars, &beacon.PendingPQSidecar{
+				Epoch:   entry.Epoch,
+				Context: ctxBytes[:],
+				AuthSig: entry.AuthSig,
+				Raw:     entry.Raw,
+			})
+			bytes += len(entry.Raw) + len(ctxBytes) + len(entry.AuthSig)
+		}
+	}
+	return peer.ReplyPendingPQSidecars(packet.RequestId, sidecars)
+}
+
+func (h *beaconHandler) handlePendingPQSidecars(peer *beacon.Peer, packet *beacon.PendingPQSidecarsPacket) error {
+	if h.beacon == nil || h.verifyPQSidecar == nil || len(packet.PendingPQSidecarsResponse) == 0 {
+		return nil
+	}
+	if len(packet.PendingPQSidecarsResponse) > maxPQSidecarsServe {
+		return fmt.Errorf("too many pending PQ sidecars in response: %d > %d", len(packet.PendingPQSidecarsResponse), maxPQSidecarsServe)
+	}
+	verified := make([]*antimev.PQSidecarEntry, 0, len(packet.PendingPQSidecarsResponse))
+	for _, sc := range packet.PendingPQSidecarsResponse {
+		if sc == nil {
+			continue
+		}
+		if h.beacon.HasPQSidecar(sc.Hash()) {
+			continue
+		}
+		entry, err := h.verifyPQSidecar(sc)
+		if err != nil {
+			if errors.Is(err, errPQPeerMisbehavior) {
+				log.Warn("Disconnecting peer after malicious PQ sidecar", "peer", peer.ID(), "hash", sc.Hash(), "err", err)
+				return err
+			}
+			log.Debug("Rejected inbound PQ sidecar", "peer", peer.ID(), "hash", sc.Hash(), "err", err)
+			continue
+		}
+		verified = append(verified, entry)
+	}
+	if len(verified) == 0 {
+		return nil
+	}
+	added := h.beacon.NotifyPQSidecars(verified)
+	for _, hash := range added {
+		(*handler)(h).AnnouncePQSidecar(hash)
+	}
+	return nil
+}
+
+func (h *beaconHandler) handleGetCommitWitnessPacket(peer *beacon.Peer, packet *beacon.GetCommitWitnessPacket) error {
+	var w []byte
+	if eng, ok := h.chain.Engine().(interface{ GetCommitWitness(common.Hash) []byte }); ok {
+		w = eng.GetCommitWitness(packet.BlockHash)
+	}
+	// Fallback (analogous to Tendermint LoadBlockCommit): read H's LastCommit from child block H+1.
+	if len(w) == 0 {
+		if hdr := h.chain.GetHeaderByHash(packet.BlockHash); hdr != nil {
+			if next := h.chain.GetHeaderByNumber(hdr.Number.Uint64() + 1); next != nil && next.ParentHash == packet.BlockHash &&
+				dbftutil.IsExtraV3(next.Extra) && len(next.Extra) > dbftutil.HashableExtraV3Len {
+				w = slices.Clone(next.Extra[dbftutil.HashableExtraV3Len:])
+			}
+		}
+	}
+	return peer.ReplyCommitWitness(packet.RequestId, w)
 }

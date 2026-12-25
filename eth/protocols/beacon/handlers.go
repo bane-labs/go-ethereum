@@ -3,6 +3,7 @@ package beacon
 import (
 	"fmt"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/p2p/tracker"
@@ -197,4 +198,89 @@ func handlePendingBlobs(backend Backend, msg Decoder, peer *Peer) error {
 	}
 	log.Debug("Receive PendingBlobs response", "from", peer.id, "requestId", res.RequestId, "blobs", len(res.PendingBlobsResponse.Blobs))
 	return backend.Handle(peer, res)
+}
+
+const maxNewPQSidecarHashes = 256
+
+func handleNewPQSidecarHashes(backend Backend, msg Decoder, peer *Peer) error {
+	ann := new(NewPQSidecarHashesPacket)
+	if err := msg.Decode(ann); err != nil {
+		return fmt.Errorf("%w: message %v: %v", errDecode, msg, err)
+	}
+	if len(*ann) > maxNewPQSidecarHashes {
+		return fmt.Errorf("%w: too many PQ sidecar hashes announced: %d > %d", errDecode, len(*ann), maxNewPQSidecarHashes)
+	}
+	for _, h := range *ann {
+		peer.markPQSidecar(h)
+	}
+	return backend.Handle(peer, ann)
+}
+
+func handleGetPendingPQSidecars(backend Backend, msg Decoder, peer *Peer) error {
+	req := new(GetPendingPQSidecarsPacket)
+	if err := msg.Decode(req); err != nil {
+		return fmt.Errorf("msg %v, decode err: %v", GetPendingPQSidecarsMsg, err)
+	}
+	log.Debug("Receive GetPendingPQSidecars request", "from", peer.id, "count", len(req.GetPendingPQSidecarsRequest))
+	return backend.Handle(peer, req)
+}
+
+func handlePendingPQSidecars(backend Backend, msg Decoder, peer *Peer) error {
+	res := new(PendingPQSidecarsPacket)
+	if err := msg.Decode(res); err != nil {
+		return fmt.Errorf("%w: message %v: %v", errDecode, msg, err)
+	}
+	tresp := tracker.Response{
+		ID:      res.RequestId,
+		MsgCode: PendingPQSidecarsMsg,
+		Size:    len(res.PendingPQSidecarsResponse),
+	}
+	if err := peer.tracker.Fulfil(tresp); err != nil {
+		return fmt.Errorf("PendingPQSidecars: %w", err)
+	}
+	reqSet := peer.consumePQSidecarReq(res.RequestId)
+	if len(res.PendingPQSidecarsResponse) > len(reqSet) {
+		return fmt.Errorf("%w: unsolicited PQ sidecar count %d > requested %d", errDecode, len(res.PendingPQSidecarsResponse), len(reqSet))
+	}
+	seen := make(map[common.Hash]struct{}, len(res.PendingPQSidecarsResponse))
+	for i, sc := range res.PendingPQSidecarsResponse {
+		if sc == nil {
+			return fmt.Errorf("%w: pq sidecar %d is nil", errDecode, i)
+		}
+		h := sc.Hash()
+		if _, requested := reqSet[h]; !requested {
+			return fmt.Errorf("%w: unrequested PQ sidecar %s", errDecode, h.Hex())
+		}
+		if _, dup := seen[h]; dup {
+			return fmt.Errorf("%w: duplicate PQ sidecar %s", errDecode, h.Hex())
+		}
+		seen[h] = struct{}{}
+		peer.markPQSidecar(h)
+	}
+	log.Debug("Receive PendingPQSidecars response", "from", peer.id, "requestId", res.RequestId, "sidecars", len(res.PendingPQSidecarsResponse))
+	return backend.Handle(peer, res)
+}
+
+func handleGetCommitWitness(backend Backend, msg Decoder, peer *Peer) error {
+	req := new(GetCommitWitnessPacket)
+	if err := msg.Decode(req); err != nil {
+		return fmt.Errorf("msg %v, decode err: %v", GetCommitWitnessMsg, err)
+	}
+	return backend.Handle(peer, req)
+}
+
+func handleCommitWitness(backend Backend, msg Decoder, peer *Peer) error {
+	res := new(CommitWitnessPacket)
+	if err := msg.Decode(res); err != nil {
+		return fmt.Errorf("%w: message %v: %v", errDecode, msg, err)
+	}
+	if err := peer.tracker.Fulfil(tracker.Response{ID: res.RequestId, MsgCode: CommitWitnessMsg, Size: 1}); err != nil {
+		return fmt.Errorf("CommitWitness: %w", err)
+	}
+	_ = peer.dispatchResponse(&Response{
+		id:   res.RequestId,
+		code: CommitWitnessMsg,
+		Res:  &res.Witness,
+	}, nil)
+	return nil
 }

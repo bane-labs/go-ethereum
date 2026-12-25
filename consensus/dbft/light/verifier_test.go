@@ -1,10 +1,19 @@
 package light
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"math/big"
+	"slices"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/dbft"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/sha3"
 )
 
 func TestVerifyV0(t *testing.T) {
@@ -288,4 +297,273 @@ func TestVerifyV2(t *testing.T) {
 	))
 	require.NoError(t, err)
 	require.Equal(t, true, VerifyHeaders([]*types.Header{parent, current}))
+}
+
+func TestVerifyV3(t *testing.T) {
+	const n = 7
+	type vkey struct {
+		priv *ecdsa.PrivateKey
+		addr common.Address
+	}
+	vals := make([]vkey, n)
+	for i := 0; i < n; i++ {
+		priv, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		vals[i] = vkey{priv: priv, addr: crypto.PubkeyToAddress(priv.PublicKey)}
+	}
+	slices.SortFunc(vals, func(a, b vkey) int { return a.addr.Cmp(b.addr) })
+	addrs := make([]common.Address, n)
+	for i, v := range vals {
+		addrs[i] = v.addr
+	}
+	nc := dbftutil.GetNextConsensusHash(addrs)
+
+	signHeader := func(h *types.Header, idxs []int) []byte {
+		hash := dbft.HonestSealHashV0(h).Bytes()
+		buf := dbftutil.FlattenAddresses(addrs)
+		for _, idx := range idxs {
+			sig, err := crypto.Sign(hash, vals[idx].priv)
+			require.NoError(t, err)
+			buf = append(buf, sig...)
+		}
+		return buf
+	}
+	makeV3 := func(parent *types.Header, num int64, lastCommit []byte) *types.Header {
+		extra := make([]byte, dbftutil.HashableExtraV3Len+len(lastCommit))
+		extra[0] = byte(dbftutil.ExtraV3)
+		extra[1] = byte(dbftutil.ExtraV3ECDSAScheme)
+		copy(extra[2:dbftutil.HashableExtraV3Len], nc.Bytes())
+		copy(extra[dbftutil.HashableExtraV3Len:], lastCommit)
+		return &types.Header{
+			ParentHash: parent.Hash(),
+			UncleHash:  types.EmptyUncleHash,
+			Difficulty: big.NewInt(2),
+			Number:     big.NewInt(num),
+			GasLimit:   30_000_000,
+			Time:       parent.Time + 2,
+			Extra:      extra,
+			MixDigest:  nc,
+		}
+	}
+
+	// ExtraV2 parent chain (block 58 -> block 59) carrying ECDSA NextConsensus in Extra[2:34].
+	extra58 := make([]byte, dbftutil.HashableExtraV1Len)
+	extra58[0] = byte(dbftutil.ExtraV2)
+	extra58[1] = byte(dbftutil.ExtraV1ECDSAScheme)
+	copy(extra58[2:2+common.HashLength], nc.Bytes())
+	h58 := &types.Header{
+		Number:    big.NewInt(58),
+		Time:      1_699_999_998,
+		Extra:     extra58,
+		MixDigest: nc,
+	}
+
+	extra59Prefix := make([]byte, dbftutil.HashableExtraV1Len)
+	extra59Prefix[0] = byte(dbftutil.ExtraV2)
+	extra59Prefix[1] = byte(dbftutil.ExtraV1ECDSAScheme)
+	copy(extra59Prefix[2:2+common.HashLength], nc.Bytes())
+	h59 := &types.Header{
+		ParentHash: h58.Hash(),
+		UncleHash:  types.EmptyUncleHash,
+		Difficulty: big.NewInt(2),
+		Number:     big.NewInt(59),
+		GasLimit:   30_000_000,
+		Time:       1_700_000_000,
+		Extra:      extra59Prefix,
+		MixDigest:  nc,
+	}
+	h59.Extra = append(h59.Extra, signHeader(h59, []int{0, 1, 2, 3, 4})...)
+
+	h60 := makeV3(h59, 60, nil)
+	h61 := makeV3(h60, 61, signHeader(h60, []int{0, 1, 2, 3, 4}))
+	h62 := makeV3(h61, 62, signHeader(h61, []int{2, 3, 4, 5, 6}))
+
+	require.True(t, VerifyHeaders([]*types.Header{h58, h59, h60, h61, h62}))
+	require.True(t, VerifyHeaders([]*types.Header{h59, h60, h61, h62}))
+	require.True(t, VerifyHeaders([]*types.Header{h60, h61, h62}))
+
+	// Fork-boundary transition ExtraV3 block as the sequence tip carries zero signatures and must fail.
+	require.False(t, VerifyHeaders([]*types.Header{h58, h59, h60}))
+
+	// Tampered signature in h62 LastCommit must fail.
+	h62BadSig := types.CopyHeader(h62)
+	h62BadSig.Extra = slices.Clone(h62.Extra)
+	h62BadSig.Extra[len(h62BadSig.Extra)-5] ^= 0xff
+	require.False(t, VerifyHeaders([]*types.Header{h60, h61, h62BadSig}))
+
+	// Unauthorized validator set in h62 LastCommit must fail against grandparent h60's NextConsensus.
+	rogueVals := make([]vkey, n)
+	for i := 0; i < n; i++ {
+		priv, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		rogueVals[i] = vkey{priv: priv, addr: crypto.PubkeyToAddress(priv.PublicKey)}
+	}
+	slices.SortFunc(rogueVals, func(a, b vkey) int { return a.addr.Cmp(b.addr) })
+	rogueAddrs := make([]common.Address, n)
+	for i, v := range rogueVals {
+		rogueAddrs[i] = v.addr
+	}
+	rogueCommit := dbftutil.FlattenAddresses(rogueAddrs)
+	hash61 := dbft.HonestSealHashV0(h61).Bytes()
+	for _, idx := range []int{0, 1, 2, 3, 4} {
+		sig, err := crypto.Sign(hash61, rogueVals[idx].priv)
+		require.NoError(t, err)
+		rogueCommit = append(rogueCommit, sig...)
+	}
+	h62Rogue := makeV3(h61, 62, rogueCommit)
+	require.False(t, VerifyHeaders([]*types.Header{h60, h61, h62Rogue}))
+
+	// Non-empty LastCommit on transition block h60 must fail.
+	h60Bad := makeV3(h59, 60, signHeader(h60, []int{0, 1, 2, 3, 4}))
+	require.False(t, VerifyHeaders([]*types.Header{h59, h60Bad}))
+
+	// Empty LastCommit on post-transition block h61 must fail.
+	h61Empty := makeV3(h60, 61, nil)
+	require.False(t, VerifyHeaders([]*types.Header{h59, h60, h61Empty}))
+
+	// 2-header ExtraV3 batches cannot certify current against parent's NextConsensus and must fail.
+	require.False(t, VerifyHeaders([]*types.Header{h59, h60}))
+	require.False(t, VerifyHeaders([]*types.Header{h60, h61}))
+
+	// Attacker self-signed 1-key ExtraV3 fork anchored at real h60 must fail.
+	attackerPriv, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	attackerAddr := crypto.PubkeyToAddress(attackerPriv.PublicKey)
+	attackerNC := dbftutil.GetNextConsensusHash([]common.Address{attackerAddr})
+	makeAttackerV3 := func(parent *types.Header, num int64) *types.Header {
+		sig, err := crypto.Sign(dbft.HonestSealHashV0(parent).Bytes(), attackerPriv)
+		require.NoError(t, err)
+		extra := make([]byte, dbftutil.HashableExtraV3Len+SingleCNAddrSigLen)
+		extra[0] = byte(dbftutil.ExtraV3)
+		extra[1] = byte(dbftutil.ExtraV3ECDSAScheme)
+		copy(extra[2:dbftutil.HashableExtraV3Len], attackerNC.Bytes())
+		copy(extra[dbftutil.HashableExtraV3Len:], attackerAddr.Bytes())
+		copy(extra[dbftutil.HashableExtraV3Len+common.AddressLength:], sig)
+		return &types.Header{
+			ParentHash: parent.Hash(),
+			UncleHash:  types.EmptyUncleHash,
+			Difficulty: big.NewInt(2),
+			Number:     big.NewInt(num),
+			GasLimit:   30_000_000,
+			Time:       parent.Time + 2,
+			Extra:      extra,
+			MixDigest:  attackerNC,
+		}
+	}
+	fake61 := makeAttackerV3(h60, 61)
+	fake62 := makeAttackerV3(fake61, 62)
+	require.False(t, VerifyHeaders([]*types.Header{h60, fake61}))
+	require.False(t, VerifyHeaders([]*types.Header{h60, fake61, fake62}))
+
+	// Reserved ExtraV3PQScheme (0x01) must fail.
+	h62ReservedPQ := types.CopyHeader(h62)
+	h62ReservedPQ.Extra = slices.Clone(h62.Extra)
+	h62ReservedPQ.Extra[1] = byte(dbftutil.ExtraV3PQScheme)
+	require.False(t, VerifyHeaders([]*types.Header{h60, h61, h62ReservedPQ}))
+
+	// Unsorted valid ECDSA signatures in LastCommit must be accepted (parity with VerifyMultiBFT).
+	h62Unsorted := makeV3(h61, 62, signHeader(h61, []int{6, 2, 5, 3, 4}))
+	require.True(t, VerifyHeaders([]*types.Header{h60, h61, h62Unsorted}))
+}
+
+func TestVerifyVersionMonotonicity(t *testing.T) {
+	priv, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	addr := crypto.PubkeyToAddress(priv.PublicKey)
+	nc := dbftutil.GetNextConsensusHash([]common.Address{addr})
+
+	sealECDSA := func(h *types.Header) []byte {
+		buf := new(bytes.Buffer)
+		dbft.EncodeSigHeader(buf, h)
+		hasher := sha3.NewLegacyKeccak256()
+		hasher.Write(buf.Bytes())
+		sig, err := crypto.Sign(hasher.Sum(nil), priv)
+		require.NoError(t, err)
+		return sig
+	}
+
+	makeSignedV0 := func(parent *types.Header, num int64) *types.Header {
+		h := &types.Header{
+			ParentHash: parent.Hash(),
+			UncleHash:  types.EmptyUncleHash,
+			Difficulty: big.NewInt(2),
+			Number:     big.NewInt(num),
+			GasLimit:   30_000_000,
+			Time:       parent.Time + 2,
+			Extra:      []byte{byte(dbftutil.ExtraV0)},
+			MixDigest:  nc,
+		}
+		sig := sealECDSA(h)
+		h.Extra = append(h.Extra, addr.Bytes()...)
+		h.Extra = append(h.Extra, sig...)
+		return h
+	}
+
+	makeSignedV1OrV2 := func(ver dbftutil.ExtraVersion, parent *types.Header, num int64) *types.Header {
+		prefix := make([]byte, dbftutil.HashableExtraV1Len)
+		prefix[0] = byte(ver)
+		prefix[1] = byte(dbftutil.ExtraV1ECDSAScheme)
+		copy(prefix[2:dbftutil.HashableExtraV1Len], nc.Bytes())
+		h := &types.Header{
+			ParentHash: parent.Hash(),
+			UncleHash:  types.EmptyUncleHash,
+			Difficulty: big.NewInt(2),
+			Number:     big.NewInt(num),
+			GasLimit:   30_000_000,
+			Time:       parent.Time + 2,
+			Extra:      prefix,
+			MixDigest:  nc,
+		}
+		sig := sealECDSA(h)
+		h.Extra = append(h.Extra, addr.Bytes()...)
+		h.Extra = append(h.Extra, sig...)
+		return h
+	}
+
+	makeV3 := func(parent *types.Header, num int64, withLastCommit bool) *types.Header {
+		extra := make([]byte, dbftutil.HashableExtraV3Len)
+		extra[0] = byte(dbftutil.ExtraV3)
+		extra[1] = byte(dbftutil.ExtraV3ECDSAScheme)
+		copy(extra[2:dbftutil.HashableExtraV3Len], nc.Bytes())
+		if withLastCommit {
+			sig, err := crypto.Sign(dbft.HonestSealHashV0(parent).Bytes(), priv)
+			require.NoError(t, err)
+			extra = append(extra, addr.Bytes()...)
+			extra = append(extra, sig...)
+		}
+		return &types.Header{
+			ParentHash: parent.Hash(),
+			UncleHash:  types.EmptyUncleHash,
+			Difficulty: big.NewInt(2),
+			Number:     big.NewInt(num),
+			GasLimit:   30_000_000,
+			Time:       parent.Time + 2,
+			Extra:      extra,
+			MixDigest:  nc,
+		}
+	}
+
+	// Valid monotonic upgrades: V0 -> V1 -> V2 -> V3 -> V3.
+	h0 := &types.Header{
+		Number:    big.NewInt(10),
+		Time:      1_700_000_000,
+		Extra:     []byte{byte(dbftutil.ExtraV0)},
+		MixDigest: nc,
+	}
+	h1V1 := makeSignedV1OrV2(dbftutil.ExtraV1, h0, 11)
+	h2V2 := makeSignedV1OrV2(dbftutil.ExtraV2, h1V1, 12)
+	h3V3 := makeV3(h2V2, 13, false)
+	h4V3 := makeV3(h3V3, 14, true)
+	require.True(t, VerifyHeaders([]*types.Header{h0, h1V1, h2V2, h3V3, h4V3}))
+
+	// Downgrades across all versions (1->0, 2->0, 2->1, 3->0, 3->1, 3->2) must be rejected.
+	require.False(t, VerifyHeaders([]*types.Header{h1V1, makeSignedV0(h1V1, 12)}), "V1 -> V0 downgrade must fail")
+	require.False(t, VerifyHeaders([]*types.Header{h2V2, makeSignedV0(h2V2, 13)}), "V2 -> V0 downgrade must fail")
+	require.False(t, VerifyHeaders([]*types.Header{h2V2, makeSignedV1OrV2(dbftutil.ExtraV1, h2V2, 13)}), "V2 -> V1 downgrade must fail")
+
+	// Zero-key ExtraV3 downgrade bridge attack: [trustedV2, fakeV3(attackerNC), fakeV0/V1/V2(attackerKey)].
+	require.False(t, VerifyHeaders([]*types.Header{h2V2, h3V3, makeSignedV0(h3V3, 14)}), "V3 -> V0 downgrade bridge must fail")
+	require.False(t, VerifyHeaders([]*types.Header{h2V2, h3V3, makeSignedV1OrV2(dbftutil.ExtraV1, h3V3, 14)}), "V3 -> V1 downgrade bridge must fail")
+	require.False(t, VerifyHeaders([]*types.Header{h2V2, h3V3, makeSignedV1OrV2(dbftutil.ExtraV2, h3V3, 14)}), "V3 -> V2 downgrade bridge must fail")
+	require.False(t, VerifyHeaders([]*types.Header{h3V3, h4V3, makeSignedV0(h4V3, 15)}), "post-V3 -> V0 downgrade must fail")
 }

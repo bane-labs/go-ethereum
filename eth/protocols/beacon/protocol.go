@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/big"
 
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/forkid"
@@ -28,7 +29,7 @@ var ProtocolVersions = []uint{BEACON3, BEACON4}
 
 // protocolLengths are the number of implemented message corresponding to
 // different protocol versions.
-var protocolLengths = map[uint]uint64{BEACON3: 12, BEACON4: 12}
+var protocolLengths = map[uint]uint64{BEACON3: 12, BEACON4: 17}
 
 // maxMessageSize is the maximum cap on the size of a protocol message.
 const maxMessageSize = 10 * 1024 * 1024
@@ -46,6 +47,11 @@ const (
 	PendingTransactionsMsg    = 0x09 // Pending transactions message
 	GetPendingBlobsMsg        = 0x0A // Get pending blobs message
 	PendingBlobsMsg           = 0x0B // Pending blobs message
+	NewPQSidecarHashesMsg     = 0x0C // New pending PQ envelope sidecar hash announcement
+	GetPendingPQSidecarsMsg   = 0x0D // Get pending PQ envelope sidecars message
+	PendingPQSidecarsMsg      = 0x0E // Pending PQ envelope sidecars response message
+	GetCommitWitnessMsg       = 0x0F // Get ExtraV3 off-header commit witness by block hash
+	CommitWitnessMsg          = 0x10 // ExtraV3 off-header commit witness response message
 )
 
 var (
@@ -99,9 +105,10 @@ func (p *NewBlockHashesPacket) Unpack() ([]common.Hash, []uint64) {
 
 // NewBlockPacket is the network packet for the block propagation message.
 type NewBlockPacket struct {
-	Block      *types.Block
-	TD         *big.Int
-	AccessList *bal.BlockAccessList // The accessList in the types.Block will not be encoded, so here we have added it separately.
+	Block         *types.Block
+	TD            *big.Int
+	AccessList    *bal.BlockAccessList // The accessList in the types.Block will not be encoded, so here we have added it separately.
+	CommitWitness []byte               `rlp:"optional"` // Off-header t-of-n ECDSA commit witness for ExtraV3 tip verification.
 }
 
 // NewBlobsRootPacket is the network packet for blobs block hash.
@@ -211,6 +218,58 @@ type PendingBlobsPacket struct {
 	PendingBlobsResponse
 }
 
+// NewPQSidecarHashesPacket announces newly cached pending PQ envelope sidecar hashes.
+type NewPQSidecarHashesPacket []common.Hash
+
+// GetPendingPQSidecarsRequest represents a pending PQ sidecar query by hash.
+type GetPendingPQSidecarsRequest []common.Hash
+
+// GetPendingPQSidecarsPacket represents a pending PQ sidecar query with request ID wrapping.
+type GetPendingPQSidecarsPacket struct {
+	RequestId uint64
+	GetPendingPQSidecarsRequest
+}
+
+// PendingPQSidecar carries a single PQ envelope sidecar together with its epoch,
+// 68-byte EnvelopeContext, and sender's 65-byte ECDSA AuthSig so peers can
+// pre-authenticate before running MPCitH-VE proof verification.
+type PendingPQSidecar struct {
+	Epoch   uint32
+	Context []byte
+	AuthSig []byte
+	Raw     []byte
+}
+
+// Hash returns the canonical 32-byte PQSidecar hash (SHA3-384[:32] of Raw).
+func (p *PendingPQSidecar) Hash() common.Hash {
+	if p == nil {
+		return common.Hash{}
+	}
+	return antimev.ComputePQSidecarHash(p.Raw)
+}
+
+// PendingPQSidecarsResponse is the network payload for pending PQ sidecar distribution.
+type PendingPQSidecarsResponse []*PendingPQSidecar
+
+// PendingPQSidecarsPacket is the network packet for pending PQ sidecar distribution
+// with request ID wrapping.
+type PendingPQSidecarsPacket struct {
+	RequestId uint64
+	PendingPQSidecarsResponse
+}
+
+// GetCommitWitnessPacket requests the ExtraV3 off-header commit witness for BlockHash.
+type GetCommitWitnessPacket struct {
+	RequestId uint64
+	BlockHash common.Hash
+}
+
+// CommitWitnessPacket returns the ExtraV3 off-header commit witness bytes (empty if unavailable).
+type CommitWitnessPacket struct {
+	RequestId uint64
+	Witness   []byte
+}
+
 func (*StatusPacket) Name() string { return "Status" }
 func (*StatusPacket) Kind() byte   { return StatusMsg }
 
@@ -246,3 +305,18 @@ func (*GetPendingBlobsRequest) Kind() byte   { return GetPendingBlobsMsg }
 
 func (*PendingBlobsResponse) Name() string { return "PendingBlobs" }
 func (*PendingBlobsResponse) Kind() byte   { return PendingBlobsMsg }
+
+func (*NewPQSidecarHashesPacket) Name() string { return "NewPQSidecarHashes" }
+func (*NewPQSidecarHashesPacket) Kind() byte   { return NewPQSidecarHashesMsg }
+
+func (*GetPendingPQSidecarsRequest) Name() string { return "GetPendingPQSidecars" }
+func (*GetPendingPQSidecarsRequest) Kind() byte   { return GetPendingPQSidecarsMsg }
+
+func (*PendingPQSidecarsResponse) Name() string { return "PendingPQSidecars" }
+func (*PendingPQSidecarsResponse) Kind() byte   { return PendingPQSidecarsMsg }
+
+func (*GetCommitWitnessPacket) Name() string { return "GetCommitWitness" }
+func (*GetCommitWitnessPacket) Kind() byte   { return GetCommitWitnessMsg }
+
+func (*CommitWitnessPacket) Name() string { return "CommitWitness" }
+func (*CommitWitnessPacket) Kind() byte   { return CommitWitnessMsg }

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -40,6 +41,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/txpool/locals"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto/pqtpke"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/eth/verifier"
@@ -58,6 +60,14 @@ type EthAPIBackend struct {
 	eth                 *Ethereum
 	gpo                 *gasprice.Oracle
 	extVerifier         *verifier.ExtensibleVerifier
+
+	pqCommitteeMu    sync.RWMutex
+	pqCommitteeCache map[uint32]*pqtpke.CommitteePublicKey
+
+	pqVerifySemOnce sync.Once
+	pqVerifySem     chan struct{}
+	pqFailMu        sync.Mutex
+	pqFailUntil     map[common.Address]time.Time
 }
 
 // ChainConfig returns the active chain configuration.

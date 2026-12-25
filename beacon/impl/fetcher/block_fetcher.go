@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/prque"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
@@ -74,15 +75,22 @@ type HeaderRequesterFn func(string, common.Hash, chan *eth.Response) (*eth.Reque
 // RequesterFn is a callback type for sending a retrieval request.
 type RequesterFn func(string, []common.Hash, chan *eth.Response) (*eth.Request, error)
 
+// CommitWitnessFetcherFn retrieves the ExtraV3 off-header commit witness for a block hash from a peer.
+type CommitWitnessFetcherFn func(peer string, hash common.Hash) ([]byte, error)
+
 // Fetcher is a collection of fetcher functions for retrieving block data from peers.
 type Fetcher struct {
-	FetchHeader HeaderRequesterFn // Fetcher function to retrieve the header of an announced block
-	FetchBodies RequesterFn       // Fetcher function to retrieve the body of an announced block
-	FetchBALs   RequesterFn       // Fetcher function to retrieve the block access list of an announced block
+	FetchHeader        HeaderRequesterFn      // Fetcher function to retrieve the header of an announced block
+	FetchBodies        RequesterFn            // Fetcher function to retrieve the body of an announced block
+	FetchBALs          RequesterFn            // Fetcher function to retrieve the block access list of an announced block
+	FetchCommitWitness CommitWitnessFetcherFn // Optional fetcher function to retrieve ExtraV3 commit witnesses
 }
 
 // headerVerifierFn is a callback type to verify a block's header for fast propagation.
 type headerVerifierFn func(header *types.Header) error
+
+// commitWitnessVerifierFn is an optional callback to verify an ExtraV3 block's off-header CommitWitness.
+type commitWitnessVerifierFn func(block *types.Block) error
 
 // BlockBroadcasterFn is a callback type for broadcasting a block to connected peers.
 type BlockBroadcasterFn func(block *types.Block, propagate bool)
@@ -157,6 +165,7 @@ func (inject *blockOrHeaderInject) hash() common.Hash {
 type ChainReader struct {
 	GetBlock             blockRetrievalFn
 	VerifyHeader         headerVerifierFn
+	VerifyCommitWitness  commitWitnessVerifierFn
 	ChainHeight          chainHeightFn
 	ChainFinalizedHeight chainFinalizedHeightFn
 }
@@ -189,9 +198,10 @@ type BlockFetcher struct {
 	queued map[common.Hash]*blockOrHeaderInject      // Set of already queued blocks (to dedup imports)
 
 	// Callbacks
-	getBlock             blockRetrievalFn       // Retrieves a block from the local chain
-	verifyHeader         headerVerifierFn       // Checks if a block's headers have a valid proof of work
-	broadcastBlock       BlockBroadcasterFn     // Broadcasts a block to connected peers
+	getBlock             blockRetrievalFn        // Retrieves a block from the local chain
+	verifyHeader         headerVerifierFn        // Checks if a block's headers have a valid proof of work
+	verifyCommitWitness  commitWitnessVerifierFn // Checks an ExtraV3 block's off-header CommitWitness
+	broadcastBlock       BlockBroadcasterFn      // Broadcasts a block to connected peers
 	chainHeight          chainHeightFn          // Retrieves the current chain's height
 	chainFinalizedHeight chainFinalizedHeightFn // Retrieves the current chain's finalized height
 	insertChain          chainInsertFn          // Injects a block into the chain
@@ -231,6 +241,7 @@ func NewBlockFetcher(chainReader ChainReader, broadcastBlock BlockBroadcasterFn,
 		queued:               make(map[common.Hash]*blockOrHeaderInject),
 		getBlock:             chainReader.GetBlock,
 		verifyHeader:         chainReader.VerifyHeader,
+		verifyCommitWitness:  chainReader.VerifyCommitWitness,
 		broadcastBlock:       broadcastBlock,
 		chainHeight:          chainReader.ChainHeight,
 		chainFinalizedHeight: chainReader.ChainFinalizedHeight,
@@ -972,6 +983,20 @@ func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
 		// Quickly validate the header and propagate the block if it passes
 		switch err := f.verifyHeader(block.Header()); err {
 		case nil:
+			if dbftutil.IsExtraV3(block.Header().Extra) {
+				if len(block.CommitWitness()) == 0 && f.fetcher.FetchCommitWitness != nil {
+					if w, err := f.fetcher.FetchCommitWitness(peer, hash); err == nil && len(w) > 0 {
+						block = block.WithCommitWitness(w)
+					}
+				}
+				if f.verifyCommitWitness != nil {
+					if err := f.verifyCommitWitness(block); err != nil {
+						log.Error("Propagated block commit witness verification failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
+						f.dropPeer(peer)
+						return
+					}
+				}
+			}
 			// All ok, quickly propagate to our peers
 			blockBroadcastOutTimer.UpdateSince(block.ReceivedAt)
 			go f.broadcastBlock(block, true)

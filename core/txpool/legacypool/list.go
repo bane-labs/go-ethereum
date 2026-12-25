@@ -537,6 +537,33 @@ func (l *list) Filter(costLimit *uint256.Int, gasLimit uint64) (types.Transactio
 	return removed, invalids
 }
 
+// FilterFunc removes all transactions matching fn from the list, returning
+// the removed transactions and (in strict mode) any higher-nonce transactions
+// invalidated by the removal.
+func (l *list) FilterFunc(fn func(*types.Transaction) bool) (types.Transactions, types.Transactions) {
+	defer l.resized(l.Len())
+	removed := l.txs.Filter(fn)
+	if len(removed) == 0 {
+		return nil, nil
+	}
+	var invalids types.Transactions
+	if l.strict {
+		lowest := uint64(math.MaxUint64)
+		for _, tx := range removed {
+			if nonce := tx.Nonce(); lowest > nonce {
+				lowest = nonce
+			}
+		}
+		invalids = l.txs.filter(func(tx *types.Transaction) bool { return tx.Nonce() > lowest })
+		if len(invalids) > 0 {
+			l.txs.reheap()
+		}
+	}
+	l.subTotalCost(removed)
+	l.subTotalCost(invalids)
+	return removed, invalids
+}
+
 // Cap places a hard limit on the number of items, returning all transactions
 // exceeding that limit.
 func (l *list) Cap(threshold int) types.Transactions {

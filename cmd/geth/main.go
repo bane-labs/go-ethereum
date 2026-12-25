@@ -133,6 +133,8 @@ var (
 		utils.AntiMEVKeyStoreFlag,
 		utils.AntiMEVEnforceECDSABlockSignatureSchemeFlag,
 		utils.AntiMEVPasswordFlag,
+		utils.PQAntiMEVKeyStoreFlag,
+		utils.PQAntiMEVPasswordFlag,
 		utils.DBFTLogLevelFlag,
 		utils.OneMsgR1CSPathFlag,
 		utils.TwoMsgR1CSPathFlag,
@@ -402,7 +404,24 @@ func startNode(ctx *cli.Context, stack *node.Node, backend ethapi.Backend, isCon
 			}
 		}
 		if bft != nil {
-			unlockAntiMEVKeyStore(ctx, stack)
+			head := backend.CurrentHeader()
+			if head != nil && backend.ChainConfig().IsNeoXPQAMEV(head.Number) {
+				// Post-NeoXPQAMEV: only the standalone PQ keystore is required;
+				// the legacy BLS antimev-keystore may already be deleted.
+				unlockPQAntiMEVKeyStore(ctx, stack)
+			} else {
+				unlockAntiMEVKeyStore(ctx, stack)
+				// Pre-fork readiness: if a standalone PQ keystore is configured
+				// or already exists at the default path, unlock it as well so
+				// the validator can auto-register its ML-KEM-768 key ahead of fork.
+				if pqKS := stack.PQAntiMEVKeyStore(); pqKS != nil {
+					pqPath := pqKS.RawPath()
+					_, statErr := os.Stat(pqPath)
+					if ctx.IsSet(utils.PQAntiMEVKeyStoreFlag.Name) || (pqPath != "" && statErr == nil) {
+						unlockPQAntiMEVKeyStore(ctx, stack)
+					}
+				}
+			}
 		}
 		ethBackend, ok := backend.(*eth.EthAPIBackend)
 		if !ok {
@@ -447,7 +466,12 @@ func unlockAccounts(ctx *cli.Context, stack *node.Node) {
 	}
 }
 
-// unlockAntiMEVKeyStore unlocks antimev keystore.
+// unlockAntiMEVKeyStore unlocks legacy BLS antimev keystore.
 func unlockAntiMEVKeyStore(ctx *cli.Context, stack *node.Node) {
 	unlockKeyStore(stack.AntiMEVKeyStore(), utils.MakeAntiMEVPasswordList(ctx))
+}
+
+// unlockPQAntiMEVKeyStore unlocks standalone post-quantum antimev keystore.
+func unlockPQAntiMEVKeyStore(ctx *cli.Context, stack *node.Node) {
+	unlockPQKeyStore(stack.PQAntiMEVKeyStore(), utils.MakePQAntiMEVPasswordList(ctx))
 }

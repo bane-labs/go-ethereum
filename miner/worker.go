@@ -67,6 +67,7 @@ type environment struct {
 	state    *state.StateDB // apply state changes here
 	tcount   int            // tx count in cycle
 	ecount   int            // envelope tx count in cycle
+	pqRound  uint32         // parent-state KeyManagementV2.roundNumber (before PreExecution)
 	size     uint64         // size of the block we are building
 	gasPool  *core.GasPool  // available gas used to pack transactions
 	coinbase common.Address
@@ -387,10 +388,21 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 	evm.SetJumpDestCache(miner.chain.JumpDestCache())
 	evm.SetPrecompileCache(miner.chain.PrecompileCache())
 
+	// Snapshot KeyManagementV2.roundNumber (slot 0) from parent state before
+	// PreExecution runs onPersistV3, matching the round dBFT uses to decrypt
+	// envelopes in this block (especially at epoch boundaries H == targetHeight).
+	var pqRound uint32
+	if miner.chainConfig.IsNeoXPQAMEV(header.Number) {
+		if roundBig := state.GetState(systemcontracts.KeyManagementProxyHash, common.Hash{}).Big(); roundBig.Sign() > 0 {
+			pqRound = uint32(roundBig.Uint64())
+		}
+	}
+
 	// Note the passed coinbase may be different with header.Coinbase.
 	return &environment{
 		signer:   types.MakeSigner(miner.chainConfig, header.Number, header.Time),
 		state:    state,
+		pqRound:  pqRound,
 		size:     uint64(header.Size()),
 		coinbase: coinbase,
 		gasPool:  core.NewGasPool(header.GasLimit),
@@ -415,6 +427,32 @@ func (miner *Miner) commitTransaction(ctx context.Context, env *environment, tx 
 		if new(big.Int).SetUint64(uint64(env.ecount)).Cmp(envelopNumberLimit) >= 0 {
 			log.Trace("Ignoring envelope transaction more than limit", "hash", tx.Hash, "limit", envelopNumberLimit)
 			return nil
+		}
+		if miner.chainConfig.IsNeoXPQAMEV(env.header.Number) && antimev.IsEnvelopeV2(tx) {
+			hdr, err := antimev.DecodeEnvelopeV2(tx)
+			if err != nil {
+				return err
+			}
+			// Enforce parent-state current-round PQ epoch (fail-closed when pqRound == 0)
+			// so stale, premature, or uninitialized-round PQ envelopes are never packed.
+			if env.pqRound == 0 || hdr.Epoch != env.pqRound {
+				log.Debug("Skipping V2 PQ envelope outside current round",
+					"hash", tx.Hash(), "epoch", hdr.Epoch, "currentRound", env.pqRound)
+				return antimev.ErrPQEpochRotation
+			}
+			miner.confMu.RLock()
+			validator := miner.pqEnvelopeValidator
+			miner.confMu.RUnlock()
+			if validator != nil {
+				from, err := types.Sender(env.signer, tx)
+				if err != nil {
+					return err
+				}
+				if err := validator(tx, from); err != nil {
+					log.Debug("Skipping V2 PQ envelope without cached sidecar", "hash", tx.Hash(), "err", err)
+					return err
+				}
+			}
 		}
 	}
 	receipt, bal, err := miner.applyTransaction(ctx, env, tx)

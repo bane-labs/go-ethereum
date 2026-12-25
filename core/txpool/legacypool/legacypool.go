@@ -278,6 +278,57 @@ type LegacyPool struct {
 	initDoneCh      chan struct{}  // is closed once the pool is initialized (for tests)
 
 	changesSinceReorg int // A counter for how many drops we've performed in-between reorg.
+
+	pqEnvelopeValidator func(tx *types.Transaction, from common.Address) error
+	pqSidecarChecker    func(hash common.Hash) bool
+}
+
+// SetPQEnvelopeValidator installs a validator callback invoked for V2 PQ Envelope
+// transactions (0xfffffffe prefix) during mempool admission.
+func (pool *LegacyPool) SetPQEnvelopeValidator(fn func(tx *types.Transaction, from common.Address) error) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	pool.pqEnvelopeValidator = fn
+}
+
+// SetPQSidecarChecker installs a read-only O(1) checker (without LRU refresh)
+// used during demoteUnexecutables/promoteExecutables to evict V2 PQ envelopes
+// whose cached sidecar has expired or been evicted.
+func (pool *LegacyPool) SetPQSidecarChecker(fn func(hash common.Hash) bool) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	pool.pqSidecarChecker = fn
+}
+
+// pqEvictionFilter returns whether NeoXPQAMEV is active at the current head and
+// a predicate identifying V2 PQ envelopes that can no longer be packed (wrong
+// epoch, uninitialized round 0, or expired/evicted PQ sidecar).
+func (pool *LegacyPool) pqEvictionFilter() (bool, func(*types.Transaction) bool) {
+	head := pool.currentHead.Load()
+	if head == nil || pool.chainconfig == nil || !pool.chainconfig.IsNeoXPQAMEV(head.Number) {
+		return false, nil
+	}
+	var currRound uint32
+	if roundBig := pool.currentState.GetState(systemcontracts.KeyManagementProxyHash, common.Hash{}).Big(); roundBig.Sign() > 0 {
+		currRound = uint32(roundBig.Uint64())
+	}
+	hasSidecar := pool.pqSidecarChecker
+	return true, func(tx *types.Transaction) bool {
+		if !antimev.IsEnvelopeV2(tx) {
+			return false
+		}
+		hdr, err := antimev.DecodeEnvelopeV2(tx)
+		if err != nil {
+			return true
+		}
+		if currRound == 0 || hdr.Epoch != currRound {
+			return true
+		}
+		if hasSidecar != nil && !hasSidecar(hdr.SidecarHash) {
+			return true
+		}
+		return false
+	}
 }
 
 type txpoolResetRequest struct {
@@ -671,6 +722,7 @@ func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 			}
 			return nil
 		},
+		ValidatePQEnvelope: pool.pqEnvelopeValidator,
 	}
 	if err := txpool.ValidateTransactionWithState(tx, pool.signer, opts); err != nil {
 		return err
@@ -1497,9 +1549,26 @@ func (pool *LegacyPool) promoteExecutables(accounts []common.Address) []*types.T
 	promotable, dropped, removedAddresses := pool.queue.promoteExecutables(accounts, gasLimit, pool.currentState, pool.pendingNonces)
 
 	// promote all promotable transactions
+	pqActive, isStalePQ := pool.pqEvictionFilter()
+	var blockedPQ map[common.Address]bool
 	promoted := make([]*types.Transaction, 0, len(promotable))
 	for _, tx := range promotable {
 		from, _ := types.Sender(pool.signer, tx) // already validated
+		if pqActive {
+			if blockedPQ[from] {
+				// Re-enqueue subsequent nonces of an account whose earlier stale V2 envelope was dropped.
+				pool.enqueueTx(tx.Hash(), tx, false)
+				continue
+			}
+			if isStalePQ(tx) {
+				if blockedPQ == nil {
+					blockedPQ = make(map[common.Address]bool)
+				}
+				blockedPQ[from] = true
+				dropped = append(dropped, tx.Hash())
+				continue
+			}
+		}
 		if pool.promoteTx(from, tx.Hash(), tx) {
 			promoted = append(promoted, tx)
 		}
@@ -1627,6 +1696,7 @@ func (pool *LegacyPool) truncateQueue() {
 func (pool *LegacyPool) demoteUnexecutables() {
 	// Iterate over all accounts and demote any non-executable transactions
 	gasLimit := pool.currentHead.Load().GasLimit
+	pqActive, isStalePQ := pool.pqEvictionFilter()
 	for addr, list := range pool.pending {
 		nonce := pool.currentState.GetNonce(addr)
 
@@ -1641,8 +1711,14 @@ func (pool *LegacyPool) demoteUnexecutables() {
 			pool.all.Remove(hash)
 			log.Trace("Removed unexecutable pending transaction", "hash", hash)
 		}
-		// Drop all transactions that are too costly (low balance or out of gas), and queue any invalids back for later
+		// Drop all transactions that are too costly (low balance or out of gas),
+		// plus expired/stale V2 PQ envelopes, and queue any invalids back for later.
 		drops, invalids := list.Filter(pool.currentState.GetBalance(addr), gasLimit)
+		if pqActive {
+			pqDrops, pqInvalids := list.FilterFunc(isStalePQ)
+			drops = append(drops, pqDrops...)
+			invalids = append(invalids, pqInvalids...)
+		}
 		for _, tx := range drops {
 			hash := tx.Hash()
 			pool.all.Remove(hash)

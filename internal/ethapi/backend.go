@@ -60,6 +60,8 @@ type Backend interface {
 	SuggestGasTipCap(ctx context.Context) (*big.Int, error)
 	EnvelopeFee(ctx context.Context) (*big.Int, error)
 	MaxEnvelopeGas(ctx context.Context) (*big.Int, error)
+	PQCommittee(ctx context.Context) (*antimev.PQCommitteeInfo, error)
+	UploadPQEnvelope(ctx context.Context, args antimev.UploadPQEnvelopeArgs) (common.Hash, error)
 	FeeHistory(ctx context.Context, blockCount uint64, lastBlock rpc.BlockNumber, rewardPercentiles []float64) (*big.Int, [][]*big.Int, []*big.Int, []float64, []*big.Int, []float64, error)
 	BlobBaseFee(ctx context.Context) *big.Int
 	BaseFee(ctx context.Context) *big.Int

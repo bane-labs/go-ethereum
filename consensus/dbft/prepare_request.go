@@ -22,8 +22,9 @@ type prepareRequest struct {
 
 	// Auxiliary fields for incoming prepareRequest filled in during its verification
 	// and used by the dBFT library.
-	missingTxs   map[common.Hash]int      // mapping from the missing transaction hash to its index in the list of proposed transactions.
-	missingBlobs map[common.Hash]struct{} // a map of missing blob commitment hashes.
+	missingTxs        map[common.Hash]int      // mapping from the missing transaction hash to its index in the list of proposed transactions.
+	missingBlobs      map[common.Hash]struct{} // a map of missing blob commitment hashes.
+	missingPQSidecars map[common.Hash]struct{} // a map of missing PQ envelope sidecar hashes.
 }
 
 var _ dbft.PrepareRequest[common.Hash, *types.Transaction] = (*prepareRequest)(nil)

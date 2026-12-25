@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/dchest/siphash"
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	beaconfetch "github.com/ethereum/go-ethereum/beacon/impl/fetcher"
 	beaconSync "github.com/ethereum/go-ethereum/beacon/impl/synchronizer"
@@ -127,6 +128,9 @@ type Beacon interface {
 	GetBlob(hash common.Hash) (hexutil.Bytes, hexutil.Bytes, []hexutil.Bytes)
 	RequestBlobs(hashes []common.Hash) []common.Hash
 	NotifyBlobs(blobs *engine.BlobsBundle)
+	HasPQSidecar(hash common.Hash) bool
+	GetPQSidecar(hash common.Hash) (*antimev.PQSidecarEntry, bool)
+	NotifyPQSidecars(entries []*antimev.PQSidecarEntry) []common.Hash
 }
 
 // FileSystem is enough of a FileSystem to satisfy [Service].
@@ -212,6 +216,7 @@ type handler struct {
 
 	downloader     *downloader.Downloader
 	beacon         Beacon
+	verifyPQSidecar func(*beaconproto.PendingPQSidecar) (*antimev.PQSidecarEntry, error)
 	fs             FileSystem
 	blobSync       bool
 	txFetcher      *fetcher.TxFetcher
@@ -337,10 +342,17 @@ func (h *handler) connectBeacon(beacon Beacon, enableSync bool) {
 		h.beacon.StartSynchronizer(h.downloader.BeaconLightSync)
 	}
 	h.beacon.StartBlockFetcher(h.BroadcastBlock, h.removePeer, beaconfetch.Fetcher{
-		FetchHeader: h.fetchHeader,
-		FetchBodies: h.fetchBodies,
-		FetchBALs:   h.fetchBALs,
+		FetchHeader:        h.fetchHeader,
+		FetchBodies:        h.fetchBodies,
+		FetchBALs:          h.fetchBALs,
+		FetchCommitWitness: h.fetchCommitWitness,
 	})
+}
+
+// setPQSidecarVerifier registers the callback used by beaconHandler to verify
+// inbound PQ envelope sidecars against on-chain KeyManagementV2 committee keys.
+func (h *handler) setPQSidecarVerifier(fn func(*beaconproto.PendingPQSidecar) (*antimev.PQSidecarEntry, error)) {
+	h.verifyPQSidecar = fn
 }
 
 // protoTracker tracks the number of active protocol handlers.
@@ -783,6 +795,81 @@ func (h *handler) fetchSidecars(id string, hashes []common.Hash, sink chan *beac
 	return peer.RequestBatchBlobs(hashes, sink)
 }
 
+// fetchCommitWitnessFromPeer requests a single ExtraV3 commit witness from peer.
+func fetchCommitWitnessFromPeer(peer *beaconPeer, hash common.Hash, timeout time.Duration, cancel <-chan struct{}) ([]byte, error) {
+	resCh := make(chan *beaconproto.Response)
+	req, err := peer.RequestCommitWitness(hash, resCh)
+	if err != nil {
+		return nil, err
+	}
+	defer req.Close()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-cancel:
+		return nil, errors.New("commit witness fetch canceled")
+	case <-timer.C:
+		return nil, fmt.Errorf("commit witness fetch timed out from peer %s", peer.ID())
+	case res := <-resCh:
+		res.Done <- nil
+		return *res.Res.(*[]byte), nil
+	}
+}
+
+// fetchCommitWitness retrieves the ExtraV3 off-header commit witness for hash
+// from a specific BEACON4 peer.
+func (h *handler) fetchCommitWitness(id string, hash common.Hash) ([]byte, error) {
+	peer := h.peers.beacon(id)
+	if peer == nil {
+		return nil, errPeerNotRegistered
+	}
+	return fetchCommitWitnessFromPeer(peer, hash, 5*time.Second, nil)
+}
+
+// FetchCommitWitnessFromPeers queries connected BEACON4 peers in parallel for
+// the ExtraV3 off-header commit witness of hash, returning the first witness
+// accepted by verify (if non-nil).
+func (h *handler) FetchCommitWitnessFromPeers(hash common.Hash, verify func([]byte) bool) []byte {
+	var targets []*beaconPeer
+	for _, p := range h.peers.allBeacons() {
+		if p.Version() >= beaconproto.BEACON4 {
+			targets = append(targets, p)
+			if len(targets) == 4 {
+				break
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	cancel := make(chan struct{})
+	defer close(cancel)
+	resultCh := make(chan []byte, len(targets))
+	for _, p := range targets {
+		go func(peer *beaconPeer) {
+			w, _ := fetchCommitWitnessFromPeer(peer, hash, 1500*time.Millisecond, cancel)
+			resultCh <- w
+		}(p)
+	}
+
+	overall := time.NewTimer(2 * time.Second)
+	defer overall.Stop()
+	for range targets {
+		select {
+		case <-overall.C:
+			return nil
+		case w := <-resultCh:
+			if len(w) > 0 && (verify == nil || verify(w)) {
+				return w
+			}
+		}
+	}
+	return nil
+}
+
 // BroadcastTransactions will propagate a batch of transactions
 // - To a square root of all peers for non-blob transactions
 // - And, separately, as announcements to all peers which are not known to
@@ -1040,6 +1127,46 @@ func (h *handler) RequestCachedBlobs(versionedHashed []common.Hash) {
 			err := peer.RequestPendingBlobs(hash[start:stop])
 			if err != nil {
 				log.Error("Failed to request blobs", "hash", hash, "peer", peer.ID(), "error", err)
+			}
+		}
+	}
+}
+
+// AnnouncePQSidecar announces a cached PQ envelope sidecar hash to all BEACON4+
+// peers that are not yet known to hold it.
+func (h *handler) AnnouncePQSidecar(hash common.Hash) {
+	peers := h.peers.beaconsWithoutPQSidecar(hash)
+	for _, peer := range peers {
+		peer.AsyncSendNewPQSidecarHash(hash)
+	}
+	log.Trace("Announced PQ sidecar", "hash", hash, "recipients", len(peers))
+}
+
+// RequestCachedPQSidecars requests missing PQ envelope sidecars from BEACON4+ peers.
+func (h *handler) RequestCachedPQSidecars(hashes []common.Hash) {
+	if len(hashes) == 0 {
+		return
+	}
+	missing := make([]common.Hash, 0, len(hashes))
+	for _, hash := range hashes {
+		if h.beacon != nil && h.beacon.HasPQSidecar(hash) {
+			continue
+		}
+		missing = append(missing, hash)
+	}
+	if len(missing) == 0 {
+		return
+	}
+	peers := h.peers.allBeacons()
+	const maxPQBatch = maxPQSidecarsServe
+	for start := 0; start < len(missing); start += maxPQBatch {
+		stop := min(start+maxPQBatch, len(missing))
+		for _, peer := range peers {
+			if peer.Version() < beaconproto.BEACON4 {
+				continue
+			}
+			if err := peer.RequestPendingPQSidecars(missing[start:stop]); err != nil {
+				log.Error("Failed to request PQ sidecars", "count", stop-start, "peer", peer.ID(), "error", err)
 			}
 		}
 	}

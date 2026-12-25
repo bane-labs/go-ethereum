@@ -8,6 +8,7 @@ export const SYS_SETTINGS = {
     POLICY_PROXY: "0x1212000000000000000000000000000000000002",
     REWARD_PROXY: "0x1212000000000000000000000000000000000003",
     BRIDGE_PROXY: "0x1212000000000000000000000000000000000004",
+    COMMITTEE_MULTISIG_PROXY: "0x1212000000000000000000000000000000000007",
     KEYMANAGEMENT_PROXY: "0x1212000000000000000000000000000000000008",
     PAYMASTER_PROXY: "0x121200000000000000000000000000000000000a",
     SYS_CALL: "0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE",
@@ -46,6 +47,7 @@ export const allocGenesis = async () => {
     const governance_deploy = await ethers.deployContract("Governance");
     const reward_deploy = await ethers.deployContract("GovReward");
     const policy_deploy = await ethers.deployContract("Policy");
+    const multisig_deploy = await ethers.deployContract("CommitteeMultiSig");
     const keymanagement_deploy = await ethers.deployContract("KeyManagementV0");
     const paymaster_deploy = await ethers.deployContract("GovPaymaster");
 
@@ -58,6 +60,9 @@ export const allocGenesis = async () => {
 
     const policy_code = await ethers.provider.send("eth_getCode", [policy_deploy.target]);
     await ethers.provider.send("hardhat_setCode", [SYS_SETTINGS.POLICY_PROXY, policy_code]);
+
+    const multisig_code = await ethers.provider.send("eth_getCode", [multisig_deploy.target]);
+    await ethers.provider.send("hardhat_setCode", [SYS_SETTINGS.COMMITTEE_MULTISIG_PROXY, multisig_code]);
 
     const keymanagement_code = await ethers.provider.send("eth_getCode", [keymanagement_deploy.target]);
     await ethers.provider.send("hardhat_setCode", [SYS_SETTINGS.KEYMANAGEMENT_PROXY, keymanagement_code]);

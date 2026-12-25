@@ -40,9 +40,14 @@ library Errors {
     error MultipleVoteNotAllowed();
     error NoVote();
     error ElectionLocked();
+    error InvalidStandByValidator();
+    error StandByValidatorExists();
+    error StandByValidatorNotFound();
 
     // KeyManagement Errors
     error InvalidMessageKey();
+    error InvalidPQKemKey();
+    error PQKemKeyAlreadyRegistered();
     error InvalidRoundNumber();
     error NotShareMember();
     error PeriodNotStarted();

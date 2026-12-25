@@ -121,6 +121,18 @@ func (s *EthereumAPI) MaxEnvelopeGas(ctx context.Context) (*hexutil.Big, error) 
 	return (*hexutil.Big)(maxGas), err
 }
 
+// PqCommittee returns the active post-quantum ML-KEM-768 committee public keys
+// (eth_pqCommittee).
+func (s *EthereumAPI) PqCommittee(ctx context.Context) (*antimev.PQCommitteeInfo, error) {
+	return s.b.PQCommittee(ctx)
+}
+
+// UploadPQEnvelope authenticates, verifies, caches, and broadcasts an out-of-band
+// post-quantum VerifiableEnvelope sidecar (eth_uploadPQEnvelope).
+func (s *EthereumAPI) UploadPQEnvelope(ctx context.Context, args antimev.UploadPQEnvelopeArgs) (common.Hash, error) {
+	return s.b.UploadPQEnvelope(ctx, args)
+}
+
 type feeHistoryResult struct {
 	OldestBlock      *hexutil.Big     `json:"oldestBlock"`
 	Reward           [][]*hexutil.Big `json:"reward,omitempty"`

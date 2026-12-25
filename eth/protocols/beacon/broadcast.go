@@ -38,9 +38,9 @@ func (p *Peer) broadcastBlocks() {
 	}
 }
 
-// announceBlobRoot is a write loop that schedules blob broadcasts
-// to the remote peer. The goal is to have an async writer that does not lock up
-// node internals and at the same time rate limits queued data.
+// announceBlobRoot is a write loop that schedules blob and PQ sidecar hash
+// announcements to the remote peer. The goal is to have an async writer that
+// does not lock up node internals and at the same time rate limits queued data.
 func (p *Peer) announceBlobRoot() {
 	for {
 		select {
@@ -49,6 +49,11 @@ func (p *Peer) announceBlobRoot() {
 				return
 			}
 			p.Log().Trace("Sent blobs block hash", "block hash", blockHash)
+		case sidecarHash := <-p.pqSidecarAnnounce:
+			if err := p.SendNewPQSidecarHashes([]common.Hash{sidecarHash}); err != nil {
+				return
+			}
+			p.Log().Trace("Sent PQ sidecar hash", "hash", sidecarHash)
 		case <-p.term:
 			return
 		}

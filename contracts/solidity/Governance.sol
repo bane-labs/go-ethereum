@@ -18,6 +18,9 @@ contract Governance is IGovernance, ReentrancyGuard, GovProxyUpgradeable {
     // GovReward contract
     address public constant GOV_REWARD =
         0x1212000000000000000000000000000000000003;
+    // CommitteeMultiSig contract
+    address public constant COMMITTEE_MULTISIG =
+        0x1212000000000000000000000000000000000007;
     address public constant KEY_MANAGEMENT =
         0x1212000000000000000000000000000000000008;
     address public constant SYS_CALL =
@@ -317,6 +320,31 @@ contract Governance is IGovernance, ReentrancyGuard, GovProxyUpgradeable {
         if (_deactivateCandidate(candidate)) blacklistedCandidates += 1;
     }
 
+    function replaceStandByValidator(
+        address oldValidator,
+        address newValidator
+    ) external {
+        if (msg.sender != COMMITTEE_MULTISIG) revert Errors.SideCallNotAllowed();
+        if (
+            newValidator == address(0) ||
+            newValidator.code.length > 0 ||
+            oldValidator == newValidator ||
+            IPolicy(POLICY).isBlackListed(newValidator)
+        ) revert Errors.InvalidStandByValidator();
+
+        uint length = standByValidators.length;
+        uint foundIdx = length;
+        for (uint i = 0; i < length; i++) {
+            address val = standByValidators[i];
+            if (val == newValidator) revert Errors.StandByValidatorExists();
+            if (val == oldValidator) foundIdx = i;
+        }
+        if (foundIdx == length) revert Errors.StandByValidatorNotFound();
+
+        standByValidators[foundIdx] = newValidator;
+        emit ReplaceStandByValidator(oldValidator, newValidator);
+    }
+
     function getCurrentConsensus() public view returns (address[] memory) {
         return currentConsensus;
     }
@@ -325,6 +353,9 @@ contract Governance is IGovernance, ReentrancyGuard, GovProxyUpgradeable {
         return pendingConsensus;
     }
 
+    function getStandByValidators() public view returns (address[] memory) {
+        return standByValidators;
+    }
     function nextEpochStartHeight() public view returns (uint) {
         return currentEpochStartHeight + epochDuration;
     }

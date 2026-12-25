@@ -20,7 +20,10 @@ contract GovReward is IGovReward, GovProxyUpgradeable {
     receive() external payable {}
 
     fallback() external payable {
-        if (msg.sig != bytes4(0xffffffff)) {
+        if (
+            msg.sig != bytes4(0xffffffff) &&
+            msg.sig != bytes4(0xfffffffe)
+        ) {
             revert Errors.InvalidSelector();
         }
         // burn required gas amount internally
