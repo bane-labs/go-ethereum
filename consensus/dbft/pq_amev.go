@@ -183,7 +183,7 @@ func (c *DBFT) maybeRegisterPQKemKey(pqKS *antimev.PQKeyStore, h *types.Header, 
 	}
 	height := h.Number.Uint64()
 	lastAttempt := c.pqKemRegLastBlock.Load()
-	if lastAttempt > 0 && height < lastAttempt+pqKemRegRetryBlocks {
+	if lastAttempt > 0 && height < (lastAttempt-1)+pqKemRegRetryBlocks {
 		return
 	}
 	localPK, err := pqKS.PQKemPubKey()
@@ -198,13 +198,20 @@ func (c *DBFT) maybeRegisterPQKemKey(pqKS *antimev.PQKeyStore, h *types.Header, 
 	if bytes.Equal(onChainPK, localPK) {
 		return
 	}
-	c.pqKemRegLastBlock.Store(height)
-	txHash, err := sendPQKemRegistration(c.txAPI, signer, signer, localPK)
-	if err != nil {
-		log.Warn("Failed to submit PQ KEM key registration", "height", height, "err", err)
-		return
-	}
-	log.Info("Submitted PQ ML-KEM-768 public key registration", "height", height, "signer", signer.Hex(), "txHash", txHash.Hex(), "pkPrefix", hex.EncodeToString(localPK[:8]))
+	c.pqKemRegLastBlock.Store(height + 1)
+	pkCopy := bytes.Clone(localPK)
+	txAPI := c.txAPI
+	go func() {
+		if c.closed.Load() {
+			return
+		}
+		txHash, err := sendPQKemRegistration(txAPI, signer, signer, pkCopy)
+		if err != nil {
+			log.Warn("Failed to submit PQ KEM key registration", "height", height, "err", err)
+			return
+		}
+		log.Info("Submitted PQ ML-KEM-768 public key registration", "height", height, "signer", signer.Hex(), "txHash", txHash.Hex(), "pkPrefix", hex.EncodeToString(pkCopy[:8]))
+	}()
 }
 
 // handlePQKeySync replaces interactive BLS DKG once NeoXPQAMEV is active.
