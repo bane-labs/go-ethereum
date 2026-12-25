@@ -267,40 +267,30 @@ contract KeyManagementV2Privnet is
 
         uint n = IGovernance(GOV).consensusSize();
         uint nextRound = roundNumber + 1;
-        _tryPackPendingPQKeys(nextRound, n);
-        if (_isPQRoundPacked(nextRound, n)) {
+        if (_tryPackPendingPQKeys(nextRound, n)) {
             _recordAndSetToNewRound(targetHeight);
         } else {
             _dropAndSetToLatestRound(targetHeight);
         }
     }
 
-    function _isPQRoundPacked(uint round, uint n) internal view returns (bool) {
-        if (n == 0) {
-            return false;
-        }
-        bytes memory raw = aggregatedCommitments[round];
-        if (raw.length != n * 32) {
-            return false;
-        }
-        bytes32 firstHash;
-        assembly {
-            firstHash := mload(add(raw, 32))
-        }
-        return pqKemByHash[firstHash].length == PQ_KEM_PK_SIZE;
-    }
-
-    function _tryPackPendingPQKeys(uint round, uint n) internal {
+    function _tryPackPendingPQKeys(
+        uint round,
+        uint n
+    ) internal returns (bool) {
         address[] memory pendingConsensus = IGovernance(GOV)
             .getPendingConsensus();
         if (pendingConsensus.length != n || n == 0) {
-            return;
+            return false;
         }
         bytes memory packedHashes = new bytes(n * 32);
         for (uint i = 0; i < n; i++) {
             bytes32 keyHash = pqKemKeyHashes[pendingConsensus[i]];
-            if (keyHash == bytes32(0)) {
-                return;
+            if (
+                keyHash == bytes32(0) ||
+                pqKemByHash[keyHash].length != PQ_KEM_PK_SIZE
+            ) {
+                return false;
             }
             uint dstOff = 32 + i * 32;
             assembly {
@@ -308,6 +298,7 @@ contract KeyManagementV2Privnet is
             }
         }
         aggregatedCommitments[round] = packedHashes;
+        return true;
     }
 
     function isRoundNumberIncreased(
@@ -452,6 +443,7 @@ contract KeyManagementV2Privnet is
                 delete recoverMsgs[round][i][j];
             }
         }
+        delete aggregatedCommitments[round];
         roundNumberOfEpochs[targetHeight] = roundNumber;
     }
 
