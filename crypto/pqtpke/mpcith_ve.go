@@ -1177,6 +1177,61 @@ func PartialDecryptVerifiable(kemSK *mlkem768.PrivateKey, nodeID int, committee 
 	return out, nil
 }
 
+func verifyRepShareCommitments(env *VerifiableEnvelope, txCtx EnvelopeContext, ds *VerifiableDecryptionShare, nodeIdx int) ([MPCRepetitions]bool, int, error) {
+	var pass [MPCRepetitions]bool
+	failCount := 0
+	for j := 0; j < MPCRepetitions; j++ {
+		rp := &env.RepProofs[j]
+		if nodeIdx < 0 || nodeIdx >= len(rp.UnopenedPackages) {
+			return pass, failCount, fmt.Errorf("pqtpke: rep %d missing package for node %d", j, ds.NodeID)
+		}
+		pkg := &rp.UnopenedPackages[nodeIdx]
+		expectedCom := computeMPCShareCommit(env.CommitteeID, txCtx, env.CiphertextHash, j, int(rp.HiddenParty), ds.NodeID, ds.Shares[j][:])
+		if subtle.ConstantTimeCompare(expectedCom[:], pkg.Commit[:]) == 1 {
+			pass[j] = true
+		} else {
+			failCount++
+		}
+	}
+	return pass, failCount, nil
+}
+
+// VerifyDecryptionShare verifies that a validator's VerifiableDecryptionShare matches
+// the published MPC share commitments in env for at least half of all repetitions.
+// Allowing up to MPCRepetitions/2 mismatched repetitions tolerates maliciously
+// grinded single-repetition envelopes where an honest validator zeroes that rep's
+// share, while rejecting fabricated garbage shares with overwhelming probability.
+func VerifyDecryptionShare(committee *CommitteePublicKey, env *VerifiableEnvelope, txCtx EnvelopeContext, ds *VerifiableDecryptionShare) error {
+	if committee == nil || env == nil || ds == nil {
+		return errors.New("pqtpke: nil committee, envelope, or decryption share")
+	}
+	if env.CommitteeID != committee.KEMCommitteeID() {
+		return errors.New("pqtpke: committee ID mismatch")
+	}
+	if len(env.RepProofs) != MPCRepetitions {
+		return fmt.Errorf("pqtpke: invalid repetition count %d", len(env.RepProofs))
+	}
+	idx := -1
+	for i, n := range committee.Nodes {
+		if n.ID == ds.NodeID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("pqtpke: unknown committee nodeID %d", ds.NodeID)
+	}
+
+	_, failCount, err := verifyRepShareCommitments(env, txCtx, ds, idx)
+	if err != nil {
+		return err
+	}
+	if failCount > MPCRepetitions/2 {
+		return fmt.Errorf("pqtpke: invalid decryption share from node %d: %d/%d commitments failed", ds.NodeID, failCount, MPCRepetitions)
+	}
+	return nil
+}
+
 func openVerifiableSeedKeyGCM(committeeID [32]byte, txCtx EnvelopeContext, keyTag [32]byte, nonce [12]byte, ciphertext []byte, seedKey [AESKeySize]byte) ([]byte, error) {
 	gcmKey := deriveRainGCMKey(seedKey)
 	defer func() {
@@ -1250,25 +1305,21 @@ func AggregateDecryptWithCache(committee *CommitteePublicKey, txCtx EnvelopeCont
 		dedupResp = append(dedupResp, ds)
 	}
 
-	failCounts := make([]int, len(dedupResp))
 	pass := make([][]bool, MPCRepetitions)
 	for j := 0; j < MPCRepetitions; j++ {
 		pass[j] = make([]bool, len(dedupResp))
-		rp := &env.RepProofs[j]
-		for k, ds := range dedupResp {
-			idx := nodeIdxByID[ds.NodeID]
-			pkg := &rp.UnopenedPackages[idx]
-			expectedCom := computeMPCShareCommit(env.CommitteeID, txCtx, env.CiphertextHash, j, int(rp.HiddenParty), ds.NodeID, ds.Shares[j][:])
-			if subtle.ConstantTimeCompare(expectedCom[:], pkg.Commit[:]) == 1 {
-				pass[j][k] = true
-			} else {
-				failCounts[k]++
-			}
-		}
 	}
-
-	for k, ds := range dedupResp {
-		if failCounts[k] > MPCRepetitions/2 {
+	for k := range dedupResp {
+		ds := &dedupResp[k]
+		idx := nodeIdxByID[ds.NodeID]
+		repPass, failCount, err := verifyRepShareCommitments(env, txCtx, ds, idx)
+		if err != nil {
+			return nil, nil, err
+		}
+		for j := 0; j < MPCRepetitions; j++ {
+			pass[j][k] = repPass[j]
+		}
+		if failCount > MPCRepetitions/2 {
 			rejected = append(rejected, ds.NodeID)
 		}
 	}

@@ -45,6 +45,7 @@ type PreBlock struct {
 	isPQ             bool
 	pqCommitteeCurr  *pqtpke.CommitteePublicKey
 	pqLocalNodeID    int
+	pqNodeIDByAddr   map[common.Address]int
 	getPQSidecar     func(common.Hash) (*antimev.PQSidecarEntry, bool)
 	txSigner         types.Signer
 	missingPQSidecar bool
@@ -171,19 +172,42 @@ func (p *PreBlock) setDataV2(pk dbft.PrivateKey) error {
 
 // Verify implements [dbft.PreBlock] interface.
 func (p *PreBlock) Verify(pub dbft.PublicKey, data []byte) error {
+	valAddr := pub.(*PublicKey).Account
 	if p.isPQ {
 		sharesCurr, err := decodeSharesV2(data)
 		if err != nil {
 			return fmt.Errorf("failed to decode V2 PQ decryption shares: %w", err)
 		}
-		if len(sharesCurr) > len(p.envelopesV2) {
-			return fmt.Errorf("invalid V2 PQ decryption shares count: expected not more than %d, got %d", len(p.envelopesV2), len(sharesCurr))
+		if len(sharesCurr) != 0 && len(sharesCurr) != len(p.envelopesV2) {
+			return fmt.Errorf("invalid V2 PQ decryption shares count: expected 0 or %d, got %d", len(p.envelopesV2), len(sharesCurr))
 		}
-		if len(sharesCurr) != len(p.envelopesV2) {
-			log.Error("some V2 PQ decryption shares are missing",
-				"validator", pub.(*PublicKey).Account,
-				"expected", len(p.envelopesV2),
-				"got", len(sharesCurr))
+		if len(sharesCurr) == 0 {
+			if len(p.envelopesV2) > 0 {
+				log.Error("some V2 PQ decryption shares are missing",
+					"validator", valAddr,
+					"expected", len(p.envelopesV2),
+					"got", 0)
+			}
+			return nil
+		}
+		if p.pqCommitteeCurr == nil {
+			return fmt.Errorf("unexpected V2 PQ decryption shares without active committee")
+		}
+		nodeID, ok := p.pqNodeIDByAddr[valAddr]
+		if !ok || nodeID <= 0 {
+			return fmt.Errorf("unknown PQ committee node ID for validator %s", valAddr)
+		}
+		for i, d := range p.envelopesV2 {
+			if d.entry == nil || d.entry.Envelope == nil {
+				return fmt.Errorf("missing PQ sidecar for envelope %d during share verification", i)
+			}
+			sh, err := pqtpke.UnmarshalSharePayload(nodeID, sharesCurr[i][:])
+			if err != nil {
+				return fmt.Errorf("invalid V2 PQ share payload for envelope %d: %w", i, err)
+			}
+			if err := pqtpke.VerifyDecryptionShare(p.pqCommitteeCurr, d.entry.Envelope, d.context, sh); err != nil {
+				return fmt.Errorf("V2 PQ share verification failed for validator %s envelope %d: %w", valAddr, i, err)
+			}
 		}
 		return nil
 	}
@@ -192,13 +216,23 @@ func (p *PreBlock) Verify(pub dbft.PublicKey, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("failed to decode V1 decryption shares: %w", err)
 	}
-	n := len(sharesCurr) + len(sharesPrev)
-	if n > len(p.envelopesV1) {
-		return fmt.Errorf("invalid V1 decryption shares count: expected not more than %d, got %d/%d", len(p.envelopesV1), len(sharesCurr), len(sharesPrev))
+	var expectedCurr, expectedPrev int
+	for _, d := range p.envelopesV1 {
+		if d.dkgRound == p.dkgRound {
+			expectedCurr++
+		} else {
+			expectedPrev++
+		}
 	}
-	if n != len(p.envelopesV1) {
+	if len(sharesCurr) != 0 && len(sharesCurr) != expectedCurr {
+		return fmt.Errorf("invalid V1 current-round decryption shares count: expected 0 or %d, got %d", expectedCurr, len(sharesCurr))
+	}
+	if len(sharesPrev) != 0 && len(sharesPrev) != expectedPrev {
+		return fmt.Errorf("invalid V1 previous-round decryption shares count: expected 0 or %d, got %d", expectedPrev, len(sharesPrev))
+	}
+	if len(sharesCurr)+len(sharesPrev) != len(p.envelopesV1) {
 		log.Error("some V1 decryption shares are missing",
-			"validator", pub.(*PublicKey).Account,
+			"validator", valAddr,
 			"expected", len(p.envelopesV1),
 			"got for current round", len(sharesCurr),
 			"got for previous round", len(sharesPrev))

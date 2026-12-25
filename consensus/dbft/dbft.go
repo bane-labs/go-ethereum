@@ -1734,11 +1734,19 @@ func (c *DBFT) newPreBlockFromContext(sealingProposal *types.Header) *PreBlock {
 		if round > 0 {
 			res.pqCommitteeCurr = c.getPQCommittee(round, nil, parentHeader)
 		}
-		if c.backend != nil && ctx.MyIndex >= 0 {
-			if dkgIndex, err := c.backend.GetDKGIndex(parentNum, ctx.MyIndex); err == nil {
-				res.pqLocalNodeID = dkgIndex
-			} else {
-				log.Warn("Failed to resolve local PQ committee node ID", "height", parentNum, "myIndex", ctx.MyIndex, "err", err)
+		if c.backend != nil {
+			res.pqNodeIDByAddr = make(map[common.Address]int, len(ctx.Validators))
+			for i, v := range ctx.Validators {
+				if pk, ok := v.(*PublicKey); ok {
+					if dkgIndex, err := c.backend.GetDKGIndex(parentNum, i); err == nil {
+						res.pqNodeIDByAddr[pk.Account] = dkgIndex
+						if i == ctx.MyIndex {
+							res.pqLocalNodeID = dkgIndex
+						}
+					} else if i == ctx.MyIndex {
+						log.Warn("Failed to resolve local PQ committee node ID", "height", parentNum, "myIndex", ctx.MyIndex, "err", err)
+					}
+				}
 			}
 		}
 	}
