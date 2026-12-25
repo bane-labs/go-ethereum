@@ -2460,6 +2460,13 @@ func (c *DBFT) GetCommitWitness(hash common.Hash) []byte {
 	return nil
 }
 
+// FetchCommitWitness returns the ExtraV3 CommitWitness for header from local
+// cache/DB, falling back to querying BEACON4 peers and verifying the returned
+// witness before persisting it.
+func (c *DBFT) FetchCommitWitness(header *types.Header) []byte {
+	return c.fetchParentCommitWitness(header)
+}
+
 // fetchParentCommitWitness returns the ExtraV3 CommitWitness for parent from
 // local cache/DB, falling back to querying BEACON4 peers and verifying the
 // returned witness before persisting it.

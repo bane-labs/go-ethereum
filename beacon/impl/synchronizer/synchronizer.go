@@ -46,6 +46,7 @@ type Choice struct {
 	second    *types.Block // The second block in this pending chain (nil if len == 1); required to certify ExtraV3 first.
 	finalized *types.Block // We suppose n-1 as the finalized block, as we've defined in block insertion.
 	latest    *types.Block // The latest received block, but may get reorged by the network.
+	seq       uint64       // Monotonic local insertion order for FIFO eviction (immune to forged timestamps).
 }
 
 // Synchronizer is responsible for synchronizing the beacon chain with the network.
@@ -57,6 +58,7 @@ type Synchronizer struct {
 	trustedHead     *types.Block                 // The block believed to be the latest finalized block
 	latestHead      *types.Block                 // The block believed to be the latest block
 	pendingChains   map[common.Hash]Choice       // map of pending sync targets, key is the earliest header
+	pendingSeq      uint64                       // monotonic sequence counter for pendingChains FIFO eviction
 	extraV3Tips     map[common.Hash]*types.Block // alternative same-height ExtraV3 tip candidates awaiting H+1 LastCommit
 	extraV3TipOrder []common.Hash                // FIFO order for bounding extraV3Tips
 	lock            sync.RWMutex                 // Mutex to protect the synchronizer state
@@ -322,20 +324,22 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 	// If not found, then try add.
 	if len(s.pendingChains) >= maxPendingChain {
 		var oldestIdx common.Hash
-		var oldestTime uint64
+		var oldestSeq uint64
 		for h, choice := range s.pendingChains {
-			if oldestIdx == (common.Hash{}) || choice.latest.Time() < oldestTime {
+			if oldestIdx == (common.Hash{}) || choice.seq < oldestSeq {
 				oldestIdx = h
-				oldestTime = choice.latest.Time()
+				oldestSeq = choice.seq
 			}
 		}
 		delete(s.pendingChains, oldestIdx)
 	}
 	// Suppose the new block is finalized, if a reorg happen, then there will be another new chain.
+	s.pendingSeq++
 	s.pendingChains[block.ParentHash()] = Choice{
 		first:     block,
 		finalized: block,
 		latest:    block,
+		seq:       s.pendingSeq,
 	}
 	s.merge(block.ParentHash())
 	// If there's no light syncing trying to connect the pending chains, then start one.
@@ -505,7 +509,7 @@ func (s *Synchronizer) finalize() {
 			break
 		}
 		if dbftutil.IsExtraV3(choice.first.Extra()) {
-			if choice.second == nil && s.trustedHead.Hash() == s.latestHead.Hash() {
+			if choice.second == nil && (s.trustedHead.Hash() == s.latestHead.Hash() || !dbftutil.IsExtraV3(s.latestHead.Extra())) {
 				break
 			}
 			var secondHdr *types.Header
