@@ -26,6 +26,9 @@ contract GovReward is IGovReward, GovProxyUpgradeable {
         ) {
             revert Errors.InvalidSelector();
         }
+        if (msg.data.length < 12) {
+            revert Errors.InvalidGasLimit();
+        }
         // burn required gas amount internally
         uint32 requiredSpace = Bytes.decodeUint32(msg.data[8:12]);
         if (requiredSpace < 21000) {
