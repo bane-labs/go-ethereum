@@ -608,8 +608,8 @@ func (c *DBFT) newBlockFromContextCb(ctx *dbft.Context[common.Hash, *types.Trans
 		}
 
 		// If we're primary, then reuse sealing state got after PrepareRequest
-		// construction.
-		if ctx.IsPrimary() {
+		// construction if it matches the current block height.
+		if ctx.IsPrimary() && c.sealingBlock != nil && c.sealingState != nil && c.sealingBlock.NumberU64() == uint64(ctx.BlockIndex) {
 			res.state = c.sealingState
 			res.receipts = c.sealingReceipts
 			res.accessList = c.sealingBlock.AccessList()
@@ -619,8 +619,8 @@ func (c *DBFT) newBlockFromContextCb(ctx *dbft.Context[common.Hash, *types.Trans
 	pre := ctx.PreBlock().(*PreBlock)
 
 	// Short path if we're primary and there's no Envelopes in the block:
-	// reuse state got after PrepareRequest construction.
-	if ctx.IsPrimary() && pre.finalState == nil {
+	// reuse state got after PrepareRequest construction if it matches current height.
+	if ctx.IsPrimary() && pre.finalState == nil && c.sealingBlock != nil && c.sealingState != nil && c.sealingBlock.NumberU64() == uint64(ctx.BlockIndex) {
 		return &Block{
 			header:              c.sealingBlock.Header(),
 			withdrawals:         c.sealingBlock.Withdrawals(),
@@ -1130,6 +1130,7 @@ func (c *DBFT) verifyPrepareRequestCb(p dbft.ConsensusPayload[common.Hash, *type
 	// sealingTransactions are not needed for proper dBFT functioning (dBFT will collect
 	// transactions via internal mechanism in this consensus view).
 	c.sealingTransactions = nil
+	c.clearSealingState()
 
 	// Pin sidecars referenced by this proposal so TTL/LRU cannot evict them mid-round.
 	if c.chain.Config().IsNeoXPQAMEV(req.SealingProposal.Number) {
@@ -1406,14 +1407,19 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 			c.lock.RLock()
 			ks := c.amevKeystore
 			c.lock.RUnlock()
+			if ks == nil {
+				return errors.New("anti-MEV keystore is not initialized")
+			}
 			var err error
-			decryptedTxsBytes, err = ks.AggregateAndDecryptWithShare(encryptedKeysCurr, encryptedMsgsCurr, sharesCurr)
-			if err != nil {
-				// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
-				return fmt.Errorf("failed to decrypt Encrypted transactions for the current DKG round %d, not enough valid shares: %w", pre.dkgRound, err)
+			if len(encryptedKeysCurr) > 0 {
+				decryptedTxsBytes, err = ks.AggregateAndDecryptWithShare(encryptedKeysCurr, encryptedMsgsCurr, sharesCurr)
+				if err != nil {
+					// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
+					return fmt.Errorf("failed to decrypt Encrypted transactions for the current DKG round %d, not enough valid shares: %w", pre.dkgRound, err)
+				}
 			}
 			var decryptedTxsBytesPrev [][]byte
-			if pre.dkgRound >= crossEpochDecryptionStartRound {
+			if pre.dkgRound >= crossEpochDecryptionStartRound && len(encryptedKeysPrev) > 0 {
 				decryptedTxsBytesPrev, err = ks.AggregateAndDecryptWithReshare(encryptedKeysPrev, encryptedMsgsPrev, sharesPrev)
 				if err != nil {
 					// Some shares are invalid, valid shares isn't enough to decrypt, wait for more shares to be collected.
@@ -1437,6 +1443,9 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 
 		// Now validate decrypted transactions and construct final list of transactions for the block.
 		parent := c.chain.GetHeader(pre.header.ParentHash, pre.header.Number.Uint64()-1)
+		if parent == nil {
+			return fmt.Errorf("missing parent header %s at height %d", pre.header.ParentHash, pre.header.Number.Uint64()-1)
+		}
 		state, err := c.chain.StateAt(parent.Root, parent.Number, parent.Time)
 		if err != nil {
 			return fmt.Errorf("failed to get parent state: %w", err)
@@ -1520,7 +1529,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		// if we're primary, then reuse receipts got after PrepareRequest construction since
 		// PreBlock verification code is not executed by block proposer.
 		preReceipts := pre.finalReceipts
-		if ctx.IsPrimary() && pre.finalState == nil {
+		if ctx.IsPrimary() && pre.finalState == nil && c.sealingBlock != nil && c.sealingBlock.NumberU64() == pre.header.Number.Uint64() {
 			preReceipts = c.sealingReceipts
 		}
 		if len(preReceipts) != len(pre.transactions) {
@@ -1877,6 +1886,12 @@ func (c *DBFT) WithFetchCommitWitness(f func(hash common.Hash, verify func([]byt
 	c.fetchCommitWitness = f
 }
 
+func (c *DBFT) clearSealingState() {
+	c.sealingState = nil
+	c.sealingBlock = nil
+	c.sealingReceipts = nil
+}
+
 // WithBeacon initializes beacon protocol related channels and functions.
 func (c *DBFT) WithBeacon(beacon Beacon, syncing SyncingFn) {
 	// The channel to broadcast new blocks in beacon protocol.
@@ -1925,6 +1940,7 @@ func (c *DBFT) postBlock(h *types.Header, state *state.StateDB) {
 		c.lastBlockHash = h.Hash()
 		c.lastBlockSealHash, _ = honestSealHash(h) // no error expected, h is verified.
 		c.lastBlockExtra = h.Extra
+		c.clearSealingState()
 		c.pinActivePQSidecars(nil)
 		err := c.initStaticPool(h, state)
 		if err != nil {
@@ -2994,6 +3010,7 @@ events:
 		// If ChangeView has happened, we always need to wait for the new proposal
 		// from miner.
 		if newView > oldView {
+			c.clearSealingState()
 			c.pinActivePQSidecars(nil)
 			log.Info("Change view detected, waiting for new sealing task to be submitted by miner", "old view", oldView, "new view", newView)
 			// The new miner logic will not refresh the proposal automatically, thus we need to request here.

@@ -122,19 +122,24 @@ func (p *PreBlock) setDataV1(pk dbft.PrivateKey) error {
 			}
 		}
 
-		// Use "try our best" approach and proceed without decryption if error happens.
-		sharesCurr, err = pk.(*Signer).AmevKeystore.DecryptWithShare(encryptedKeysCurr)
-		if err != nil {
-			log.Error("failed to construct decryption shares for the current DKG round, skipping",
-				"round", p.dkgRound,
-				"error", err)
-		}
-		if p.dkgRound >= crossEpochDecryptionStartRound {
-			sharesPrev, err = pk.(*Signer).AmevKeystore.DecryptWithReshare(encryptedKeysPrev)
-			if err != nil {
-				log.Error("failed to construct decryption shares for the previous DKG round, skipping",
-					"round", p.dkgRound-1,
-					"error", err)
+		ks := pk.(*Signer).AmevKeystore
+		if ks != nil {
+			// Use "try our best" approach and proceed without decryption if error happens.
+			if len(encryptedKeysCurr) > 0 {
+				sharesCurr, err = ks.DecryptWithShare(encryptedKeysCurr)
+				if err != nil {
+					log.Error("failed to construct decryption shares for the current DKG round, skipping",
+						"round", p.dkgRound,
+						"error", err)
+				}
+			}
+			if p.dkgRound >= crossEpochDecryptionStartRound && len(encryptedKeysPrev) > 0 {
+				sharesPrev, err = ks.DecryptWithReshare(encryptedKeysPrev)
+				if err != nil {
+					log.Error("failed to construct decryption shares for the previous DKG round, skipping",
+						"round", p.dkgRound-1,
+						"error", err)
+				}
 			}
 		}
 	}
