@@ -105,6 +105,9 @@ func SplitShamir(secret []byte, threshold, total int) ([]Share, error) {
 // InterpolateAt evaluates the unique polynomial of degree < threshold passing
 // through the provided shares at targetX.
 func InterpolateAt(shares []Share, threshold int, targetX byte) ([]byte, error) {
+	if threshold < 1 {
+		return nil, fmt.Errorf("invalid threshold %d", threshold)
+	}
 	if len(shares) < threshold {
 		return nil, fmt.Errorf("insufficient shares: got %d, need %d", len(shares), threshold)
 	}
