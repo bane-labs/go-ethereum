@@ -28,12 +28,13 @@ var (
 )
 
 // PQSidecarEntry stores a verified post-quantum VerifiableEnvelope together with
-// its canonical bytes, EnvelopeContext, and pre-verified MPCitH cache.
+// its canonical bytes, EnvelopeContext, sender upload AuthSig, and pre-verified MPCitH cache.
 type PQSidecarEntry struct {
 	Hash     common.Hash
 	Epoch    uint32
 	Sender   common.Address
 	Context  pqtpke.EnvelopeContext
+	AuthSig  []byte
 	Raw      []byte
 	Envelope *pqtpke.VerifiableEnvelope
 	Cache    *pqtpke.VerifiedEnvelopeCache
@@ -76,12 +77,16 @@ func NewPQSidecarPool(maxEntries, maxPerAccount int, ttl time.Duration) *PQSidec
 }
 
 // CanAcceptAccount checks whether sender still has spare unmined sidecar quota.
-// Intended to be called before expensive VerifyEnvelopeProof work on RPC upload.
+// Intended to be called before expensive VerifyEnvelopeProof work on RPC/P2P ingress.
+// Zero address is always rejected so attackers cannot bypass per-account quotas.
 func (p *PQSidecarPool) CanAcceptAccount(sender common.Address) bool {
+	if sender == (common.Address{}) {
+		return false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.purgeExpiredLocked(p.now())
-	if sender == (common.Address{}) || p.maxPerAccount <= 0 {
+	if p.maxPerAccount <= 0 {
 		return true
 	}
 	return len(p.bySender[sender]) < p.maxPerAccount
@@ -119,7 +124,7 @@ func (p *PQSidecarPool) Get(hash common.Hash) (*PQSidecarEntry, bool) {
 // Add inserts a verified PQSidecarEntry into the pool, enforcing per-account quota
 // and global LRU capacity. Inserting an already-present hash is an idempotent no-op.
 func (p *PQSidecarPool) Add(entry *PQSidecarEntry) error {
-	if entry == nil || entry.Envelope == nil || len(entry.Raw) == 0 {
+	if entry == nil || entry.Envelope == nil || len(entry.Raw) == 0 || entry.Sender == (common.Address{}) {
 		return ErrInvalidPQEnvelope
 	}
 	p.mu.Lock()
@@ -132,7 +137,7 @@ func (p *PQSidecarPool) Add(entry *PQSidecarEntry) error {
 		p.lru.MoveToFront(el)
 		return nil
 	}
-	if entry.Sender != (common.Address{}) && p.maxPerAccount > 0 {
+	if p.maxPerAccount > 0 {
 		if len(p.bySender[entry.Sender]) >= p.maxPerAccount {
 			return ErrPQSidecarAccountQuotaExceeded
 		}
@@ -146,19 +151,21 @@ func (p *PQSidecarPool) Add(entry *PQSidecarEntry) error {
 	}
 
 	cp := *entry
+	if len(entry.AuthSig) > 0 {
+		cp.AuthSig = make([]byte, len(entry.AuthSig))
+		copy(cp.AuthSig, entry.AuthSig)
+	}
 	if cp.AddedAt.IsZero() {
 		cp.AddedAt = now
 	}
 	el := p.lru.PushFront(&cp)
 	p.entries[cp.Hash] = el
-	if cp.Sender != (common.Address{}) {
-		set, ok := p.bySender[cp.Sender]
-		if !ok {
-			set = make(map[common.Hash]struct{})
-			p.bySender[cp.Sender] = set
-		}
-		set[cp.Hash] = struct{}{}
+	set, ok := p.bySender[cp.Sender]
+	if !ok {
+		set = make(map[common.Hash]struct{})
+		p.bySender[cp.Sender] = set
 	}
+	set[cp.Hash] = struct{}{}
 	return nil
 }
 

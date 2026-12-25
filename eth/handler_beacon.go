@@ -530,10 +530,15 @@ func (h *beaconHandler) handleNewPQSidecarHashes(peer *beacon.Peer, packet *beac
 		return nil
 	}
 	missing := make([]common.Hash, 0, min(len(*packet), maxPQSidecarsServe))
+	seen := make(map[common.Hash]struct{}, min(len(*packet), maxPQSidecarsServe))
 	for _, hash := range *packet {
 		if len(missing) >= maxPQSidecarsServe {
 			break
 		}
+		if _, dup := seen[hash]; dup {
+			continue
+		}
+		seen[hash] = struct{}{}
 		if !h.beacon.HasPQSidecar(hash) {
 			missing = append(missing, hash)
 		}
@@ -549,12 +554,17 @@ func (h *beaconHandler) handleGetPendingPQSidecarsPacket(peer *beacon.Peer, pack
 		bytes    int
 		lookups  int
 		sidecars []*beacon.PendingPQSidecar
+		seen     = make(map[common.Hash]struct{}, min(len(packet.GetPendingPQSidecarsRequest), maxPQSidecarsServe))
 	)
 	if h.beacon != nil {
 		for _, hash := range packet.GetPendingPQSidecarsRequest {
 			if bytes >= softResponseLimit || len(sidecars) >= maxPQSidecarsServe || lookups >= 2*maxPQSidecarsServe {
 				break
 			}
+			if _, dup := seen[hash]; dup {
+				continue
+			}
+			seen[hash] = struct{}{}
 			lookups++
 			entry, ok := h.beacon.GetPQSidecar(hash)
 			if !ok || entry == nil {
@@ -564,9 +574,10 @@ func (h *beaconHandler) handleGetPendingPQSidecarsPacket(peer *beacon.Peer, pack
 			sidecars = append(sidecars, &beacon.PendingPQSidecar{
 				Epoch:   entry.Epoch,
 				Context: ctxBytes[:],
+				AuthSig: entry.AuthSig,
 				Raw:     entry.Raw,
 			})
-			bytes += len(entry.Raw) + len(ctxBytes)
+			bytes += len(entry.Raw) + len(ctxBytes) + len(entry.AuthSig)
 		}
 	}
 	return peer.ReplyPendingPQSidecars(packet.RequestId, sidecars)
@@ -575,6 +586,9 @@ func (h *beaconHandler) handleGetPendingPQSidecarsPacket(peer *beacon.Peer, pack
 func (h *beaconHandler) handlePendingPQSidecars(peer *beacon.Peer, packet *beacon.PendingPQSidecarsPacket) error {
 	if h.beacon == nil || h.verifyPQSidecar == nil || len(packet.PendingPQSidecarsResponse) == 0 {
 		return nil
+	}
+	if len(packet.PendingPQSidecarsResponse) > maxPQSidecarsServe {
+		return fmt.Errorf("too many pending PQ sidecars in response: %d > %d", len(packet.PendingPQSidecarsResponse), maxPQSidecarsServe)
 	}
 	verified := make([]*antimev.PQSidecarEntry, 0, len(packet.PendingPQSidecarsResponse))
 	for _, sc := range packet.PendingPQSidecarsResponse {
@@ -586,6 +600,10 @@ func (h *beaconHandler) handlePendingPQSidecars(peer *beacon.Peer, packet *beaco
 		}
 		entry, err := h.verifyPQSidecar(sc)
 		if err != nil {
+			if errors.Is(err, errPQPeerMisbehavior) {
+				log.Warn("Disconnecting peer after malicious PQ sidecar", "peer", peer.ID(), "hash", sc.Hash(), "err", err)
+				return err
+			}
 			log.Debug("Rejected inbound PQ sidecar", "peer", peer.ID(), "hash", sc.Hash(), "err", err)
 			continue
 		}

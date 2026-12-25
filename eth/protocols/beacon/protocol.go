@@ -230,11 +230,13 @@ type GetPendingPQSidecarsPacket struct {
 	GetPendingPQSidecarsRequest
 }
 
-// PendingPQSidecar carries a single PQ envelope sidecar together with its epoch
-// and 68-byte EnvelopeContext so peers can verify its MPCitH-VE proof directly.
+// PendingPQSidecar carries a single PQ envelope sidecar together with its epoch,
+// 68-byte EnvelopeContext, and sender's 65-byte ECDSA AuthSig so peers can
+// pre-authenticate before running MPCitH-VE proof verification.
 type PendingPQSidecar struct {
 	Epoch   uint32
 	Context []byte
+	AuthSig []byte
 	Raw     []byte
 }
 
@@ -304,17 +306,17 @@ func (*GetPendingBlobsRequest) Kind() byte   { return GetPendingBlobsMsg }
 func (*PendingBlobsResponse) Name() string { return "PendingBlobs" }
 func (*PendingBlobsResponse) Kind() byte   { return PendingBlobsMsg }
 
-func (*NewPQSidecarHashesPacket) Name() string    { return "NewPQSidecarHashes" }
-func (*NewPQSidecarHashesPacket) Kind() byte      { return NewPQSidecarHashesMsg }
+func (*NewPQSidecarHashesPacket) Name() string { return "NewPQSidecarHashes" }
+func (*NewPQSidecarHashesPacket) Kind() byte   { return NewPQSidecarHashesMsg }
 
 func (*GetPendingPQSidecarsRequest) Name() string { return "GetPendingPQSidecars" }
 func (*GetPendingPQSidecarsRequest) Kind() byte   { return GetPendingPQSidecarsMsg }
 
-func (*PendingPQSidecarsResponse) Name() string   { return "PendingPQSidecars" }
-func (*PendingPQSidecarsResponse) Kind() byte     { return PendingPQSidecarsMsg }
+func (*PendingPQSidecarsResponse) Name() string { return "PendingPQSidecars" }
+func (*PendingPQSidecarsResponse) Kind() byte   { return PendingPQSidecarsMsg }
 
-func (*GetCommitWitnessPacket) Name() string      { return "GetCommitWitness" }
-func (*GetCommitWitnessPacket) Kind() byte        { return GetCommitWitnessMsg }
+func (*GetCommitWitnessPacket) Name() string { return "GetCommitWitness" }
+func (*GetCommitWitnessPacket) Kind() byte   { return GetCommitWitnessMsg }
 
-func (*CommitWitnessPacket) Name() string         { return "CommitWitness" }
-func (*CommitWitnessPacket) Kind() byte           { return CommitWitnessMsg }
+func (*CommitWitnessPacket) Name() string { return "CommitWitness" }
+func (*CommitWitnessPacket) Kind() byte   { return CommitWitnessMsg }

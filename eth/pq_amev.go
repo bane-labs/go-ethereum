@@ -24,6 +24,10 @@ var (
 	errPQCommitteeNotReady = errors.New("post-quantum committee keys are not ready")
 	errPQSenderBlacklisted = errors.New("sender is blacklisted by policy")
 	errPQInsufficientFunds = errors.New("insufficient balance for PQ envelope fee")
+	errPQNonceTooLow       = errors.New("PQ envelope nonce too low")
+	// errPQPeerMisbehavior marks cryptographic or structural sidecar violations
+	// that an honest peer would never send, triggering peer disconnection on P2P ingress.
+	errPQPeerMisbehavior = errors.New("malicious PQ sidecar payload")
 )
 
 func (b *EthAPIBackend) callSystemView(ctx context.Context, contract common.Address, contractABI abi.ABI, method string, args ...any) ([]any, error) {
@@ -73,6 +77,15 @@ func (b *EthAPIBackend) getPQCommitteeByRound(ctx context.Context, round uint32)
 	if round == 0 {
 		return nil, errPQCommitteeNotReady
 	}
+	b.pqCommitteeMu.RLock()
+	if b.pqCommitteeCache != nil {
+		if comm, ok := b.pqCommitteeCache[round]; ok {
+			b.pqCommitteeMu.RUnlock()
+			return comm, nil
+		}
+	}
+	b.pqCommitteeMu.RUnlock()
+
 	out, err := b.callSystemView(ctx, systemcontracts.KeyManagementProxyHash, systemcontracts.KeyManagementABIBasic, "getPQCommitteeBundle", big.NewInt(int64(round)))
 	if err != nil || len(out) == 0 {
 		return nil, fmt.Errorf("failed to query getPQCommitteeBundle(%d): %w", round, err)
@@ -81,7 +94,17 @@ func (b *EthAPIBackend) getPQCommitteeByRound(ctx context.Context, round uint32)
 	if !ok || len(raw) == 0 {
 		return nil, errPQCommitteeNotReady
 	}
-	return antimev.PQCommitteeFromBundle(raw)
+	comm, err := antimev.PQCommitteeFromBundle(raw)
+	if err != nil {
+		return nil, err
+	}
+	b.pqCommitteeMu.Lock()
+	if b.pqCommitteeCache == nil {
+		b.pqCommitteeCache = make(map[uint32]*pqtpke.CommitteePublicKey)
+	}
+	b.pqCommitteeCache[round] = comm
+	b.pqCommitteeMu.Unlock()
+	return comm, nil
 }
 
 // PQCommittee implements eth_pqCommittee.
@@ -117,84 +140,113 @@ func (b *EthAPIBackend) PQCommittee(ctx context.Context) (*antimev.PQCommitteeIn
 	}, nil
 }
 
-// UploadPQEnvelope implements eth_uploadPQEnvelope with pre-authentication
-// (signature, StateDB blacklist/balance, and per-account sidecar quota) BEFORE
-// executing MPCitH-VE verification.
-func (b *EthAPIBackend) UploadPQEnvelope(ctx context.Context, args antimev.UploadPQEnvelopeArgs) (common.Hash, error) {
+// precheckPQSidecar enforces all cheap pre-authentication, policy, epoch, and quota
+// checks shared by RPC (eth_uploadPQEnvelope) and P2P (verifyInboundPQSidecar) ingress
+// BEFORE running MPCitH-VE verification.
+// Cryptographic/structural violations wrap errPQPeerMisbehavior; transient state-race
+// rejections (fork/epoch boundary, balance, nonce, blacklist, quota) do not.
+func (b *EthAPIBackend) precheckPQSidecar(raw []byte, envCtx pqtpke.EnvelopeContext, authSig []byte) (common.Hash, error) {
+	if len(raw) == 0 || len(raw) > antimev.MaxPQSidecarSize {
+		return common.Hash{}, fmt.Errorf("%w: %w: %d bytes", errPQPeerMisbehavior, antimev.ErrPQSidecarTooLarge, len(raw))
+	}
+	if envCtx.GasLimit < antimev.MinEncryptedGasLimit {
+		return common.Hash{}, fmt.Errorf("%w: invalid encrypted gas limit: got %d, min %d", errPQPeerMisbehavior, envCtx.GasLimit, antimev.MinEncryptedGasLimit)
+	}
+	sender := common.BytesToAddress(envCtx.Sender[:])
+	if sender == (common.Address{}) {
+		return common.Hash{}, fmt.Errorf("%w: zero sender address", errPQPeerMisbehavior)
+	}
+
+	envHash := antimev.ComputePQSidecarHash(raw)
+
+	// 1. Pre-Auth: verify sender's ECDSA upload signature before any state or ZK work.
+	if err := antimev.VerifyPQUploadAuthSig(sender, envCtx.Epoch, envHash, authSig); err != nil {
+		return common.Hash{}, fmt.Errorf("%w: %w", errPQPeerMisbehavior, err)
+	}
+
 	head := b.CurrentHeader()
 	if head == nil || !b.ChainConfig().IsNeoXPQAMEV(head.Number) {
 		return common.Hash{}, errPQAMEVNotActive
 	}
-	if len(args.Sidecar) == 0 || len(args.Sidecar) > antimev.MaxPQSidecarSize {
-		return common.Hash{}, fmt.Errorf("%w: %d bytes", antimev.ErrPQSidecarTooLarge, len(args.Sidecar))
-	}
-	if args.GasLimit < antimev.MinEncryptedGasLimit {
-		return common.Hash{}, fmt.Errorf("invalid encrypted gas limit: got %d, min %d", args.GasLimit, antimev.MinEncryptedGasLimit)
-	}
-
 	if b.eth.beacon == nil {
 		return common.Hash{}, errPQCommitteeNotReady
 	}
-	envHash := antimev.ComputePQSidecarHash(args.Sidecar)
-	if b.eth.beacon.HasPQSidecar(envHash) {
-		return envHash, nil
-	}
 
-	// 1. Pre-Auth: verify sender's ECDSA upload signature before any heavy work.
-	if err := antimev.VerifyPQUploadAuthSig(args.Sender, args.Epoch, envHash, args.AuthSig); err != nil {
-		return common.Hash{}, err
-	}
-
-	// 2. Pre-Auth: check Policy blacklist & account balance covers minimum envelope fee.
+	// 2. State checks: O(1) slot-0 epoch check, Policy blacklist, balance, and nonce.
 	stateDb, err := b.eth.blockchain.State()
 	if err != nil {
 		return common.Hash{}, err
 	}
-	if stateDb.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(args.Sender)) != (common.Hash{}) {
+	roundBig := stateDb.GetState(systemcontracts.KeyManagementProxyHash, common.Hash{}).Big()
+	if roundBig.Sign() <= 0 {
+		return common.Hash{}, errPQCommitteeNotReady
+	}
+	currentRound := uint32(roundBig.Uint64())
+	if envCtx.Epoch != currentRound {
+		return common.Hash{}, fmt.Errorf("%w: invalid PQ epoch %d (current %d)", antimev.ErrPQEpochRotation, envCtx.Epoch, currentRound)
+	}
+	if stateDb.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBlackListStateHash(sender)) != (common.Hash{}) {
 		return common.Hash{}, errPQSenderBlacklisted
+	}
+	if envCtx.TxNonce < stateDb.GetNonce(sender) {
+		return common.Hash{}, fmt.Errorf("%w: got %d, state %d", errPQNonceTooLow, envCtx.TxNonce, stateDb.GetNonce(sender))
 	}
 	baseFee := stateDb.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetBaseFeeStateHash()).Big()
 	minTip := stateDb.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetMinGasTipCapStateHash()).Big()
 	envFee := stateDb.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetEnvelopeFeeStateHash()).Big()
 	minGasPrice := new(big.Int).Add(baseFee, minTip)
 	minGasPrice.Add(minGasPrice, envFee)
-	minCost := new(big.Int).Mul(minGasPrice, new(big.Int).SetUint64(uint64(args.GasLimit)))
-	if stateDb.GetBalance(args.Sender).ToBig().Cmp(minCost) < 0 {
+	minCost := new(big.Int).Mul(minGasPrice, new(big.Int).SetUint64(uint64(envCtx.GasLimit)))
+	if stateDb.GetBalance(sender).ToBig().Cmp(minCost) < 0 {
 		return common.Hash{}, errPQInsufficientFunds
 	}
 
-	// 3. Pre-Auth: enforce per-account unmined sidecar quota before ZK proof verification.
-	if !b.eth.beacon.CanAcceptPQSidecarAccount(args.Sender) {
+	// 3. Per-account unmined sidecar quota before ZK proof verification.
+	if !b.eth.beacon.CanAcceptPQSidecarAccount(sender) {
 		return common.Hash{}, antimev.ErrPQSidecarAccountQuotaExceeded
 	}
+	return envHash, nil
+}
 
-	// 4. Epoch check: only currentRound is decryptable by the active PQ committee.
-	currentRound, err := b.getPQRound(ctx)
-	if err != nil {
+// UploadPQEnvelope implements eth_uploadPQEnvelope with pre-authentication
+// (signature, StateDB blacklist/balance/nonce, epoch, and per-account sidecar quota)
+// BEFORE executing MPCitH-VE verification.
+func (b *EthAPIBackend) UploadPQEnvelope(ctx context.Context, args antimev.UploadPQEnvelopeArgs) (common.Hash, error) {
+	if b.eth.beacon == nil {
+		return common.Hash{}, errPQCommitteeNotReady
+	}
+	if len(args.Sidecar) > 0 && len(args.Sidecar) <= antimev.MaxPQSidecarSize {
+		envHash := antimev.ComputePQSidecarHash(args.Sidecar)
+		if b.eth.beacon.HasPQSidecar(envHash) {
+			return envHash, nil
+		}
+	}
+
+	envCtx := antimev.BuildPQEnvelopeContext(args.Epoch, args.GasLimit, args.InnerTxHash, args.Sender, uint64(args.Nonce))
+	if _, err := b.precheckPQSidecar(args.Sidecar, envCtx, args.AuthSig); err != nil {
 		return common.Hash{}, err
 	}
-	if args.Epoch != currentRound {
-		return common.Hash{}, fmt.Errorf("invalid PQ epoch %d (current %d)", args.Epoch, currentRound)
-	}
 
-	// 5. Verify 168-bit MPCitH-VE proof bound to EnvelopeContext (with RepHashes early-abort).
+	// Verify 168-bit MPCitH-VE + Rain-8 proof bound to EnvelopeContext.
 	committee, err := b.getPQCommitteeByRound(ctx, args.Epoch)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	envCtx := antimev.BuildPQEnvelopeContext(args.Epoch, args.GasLimit, args.InnerTxHash, args.Sender, uint64(args.Nonce))
 	env, cache, verifiedHash, err := antimev.PQVerifySidecar(committee, args.Sidecar, envCtx)
 	if err != nil {
 		return common.Hash{}, err
 	}
 	rawCopy := make([]byte, len(args.Sidecar))
 	copy(rawCopy, args.Sidecar)
+	sigCopy := make([]byte, len(args.AuthSig))
+	copy(sigCopy, args.AuthSig)
 
 	if err := b.eth.beacon.NotifyPQSidecar(&antimev.PQSidecarEntry{
 		Hash:     verifiedHash,
 		Epoch:    args.Epoch,
 		Sender:   args.Sender,
 		Context:  envCtx,
+		AuthSig:  sigCopy,
 		Raw:      rawCopy,
 		Envelope: env,
 		Cache:    cache,
@@ -257,25 +309,24 @@ func (eth *Ethereum) hasValidPQSidecarForTx(tx *types.Transaction, from common.A
 }
 
 // verifyInboundPQSidecar verifies a PQSidecar received over the BEACON4 P2P
-// protocol against on-chain KeyManagementV2 committee keys before caching it
-// in the beacon client.
+// protocol using the same pre-authentication, policy, epoch, and quota rules as
+// RPC upload before verifying its MPCitH-VE + Rain-8 proof.
 func (eth *Ethereum) verifyInboundPQSidecar(pkt *beaconproto.PendingPQSidecar) (*antimev.PQSidecarEntry, error) {
 	if pkt == nil || len(pkt.Raw) == 0 || len(pkt.Raw) > antimev.MaxPQSidecarSize {
-		return nil, antimev.ErrPQSidecarTooLarge
+		return nil, fmt.Errorf("%w: %w", errPQPeerMisbehavior, antimev.ErrPQSidecarTooLarge)
 	}
 	envCtx, err := antimev.PQEnvelopeContextFromBytes(pkt.Context)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errPQPeerMisbehavior, err)
 	}
 	if envCtx.Epoch != pkt.Epoch {
-		return nil, antimev.ErrPQSidecarContextMismatch
-	}
-	sender := common.BytesToAddress(envCtx.Sender[:])
-	if eth.beacon == nil || !eth.beacon.CanAcceptPQSidecarAccount(sender) {
-		return nil, antimev.ErrPQSidecarAccountQuotaExceeded
+		return nil, fmt.Errorf("%w: %w", errPQPeerMisbehavior, antimev.ErrPQSidecarContextMismatch)
 	}
 	if eth.APIBackend == nil {
 		return nil, errPQCommitteeNotReady
+	}
+	if _, err := eth.APIBackend.precheckPQSidecar(pkt.Raw, envCtx, pkt.AuthSig); err != nil {
+		return nil, err
 	}
 	committee, err := eth.APIBackend.getPQCommitteeByRound(context.Background(), pkt.Epoch)
 	if err != nil {
@@ -283,18 +334,22 @@ func (eth *Ethereum) verifyInboundPQSidecar(pkt *beaconproto.PendingPQSidecar) (
 	}
 	env, cache, verifiedHash, err := antimev.PQVerifySidecar(committee, pkt.Raw, envCtx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errPQPeerMisbehavior, err)
 	}
 	if verifiedHash != pkt.Hash() {
-		return nil, antimev.ErrInvalidPQEnvelope
+		return nil, fmt.Errorf("%w: %w", errPQPeerMisbehavior, antimev.ErrInvalidPQEnvelope)
 	}
+	sender := common.BytesToAddress(envCtx.Sender[:])
 	rawCopy := make([]byte, len(pkt.Raw))
 	copy(rawCopy, pkt.Raw)
+	sigCopy := make([]byte, len(pkt.AuthSig))
+	copy(sigCopy, pkt.AuthSig)
 	return &antimev.PQSidecarEntry{
 		Hash:     verifiedHash,
 		Epoch:    pkt.Epoch,
 		Sender:   sender,
 		Context:  envCtx,
+		AuthSig:  sigCopy,
 		Raw:      rawCopy,
 		Envelope: env,
 		Cache:    cache,

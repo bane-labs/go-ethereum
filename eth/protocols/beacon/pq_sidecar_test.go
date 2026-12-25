@@ -62,6 +62,7 @@ func TestPQSidecarBeacon4Roundtrip(t *testing.T) {
 	sample := &PendingPQSidecar{
 		Epoch:   7,
 		Context: bytes.Repeat([]byte{0x42}, 68),
+		AuthSig: bytes.Repeat([]byte{0x11}, 65),
 		Raw:     []byte("pq-sidecar-wire-payload-test"),
 	}
 	wantHash := sample.Hash()
@@ -136,6 +137,85 @@ func TestPQSidecarRejectedOnBeacon3(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for BEACON3 peer to reject PQ message")
 	}
+}
+
+func TestPQSidecarProtocolDiscipline(t *testing.T) {
+	t.Parallel()
+
+	// 1. Oversized NewPQSidecarHashesPacket (> 256) must disconnect peer.
+	t.Run("oversized announcement", func(t *testing.T) {
+		backend := &pqSidecarTestBackend{
+			announced: make(chan []common.Hash, 1),
+			received:  make(chan []*PendingPQSidecar, 1),
+			store:     map[common.Hash]*PendingPQSidecar{},
+		}
+		peer, errc := newTestPeer("spam-ann", BEACON4, backend)
+		defer peer.close()
+
+		ann := make(NewPQSidecarHashesPacket, maxNewPQSidecarHashes+1)
+		for i := range ann {
+			ann[i] = common.BigToHash(common.Big1)
+			ann[i][0] = byte(i)
+			ann[i][1] = byte(i >> 8)
+		}
+		_ = p2p.Send(peer.app, NewPQSidecarHashesMsg, &ann)
+
+		select {
+		case err := <-errc:
+			if err == nil {
+				t.Fatal("expected error for oversized NewPQSidecarHashesPacket")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for oversized NewPQSidecarHashesPacket rejection")
+		}
+	})
+
+	// 2. Unrequested sidecar hash in PendingPQSidecarsPacket must disconnect peer.
+	t.Run("unrequested sidecar hash", func(t *testing.T) {
+		backend := &pqSidecarTestBackend{
+			announced: make(chan []common.Hash, 1),
+			received:  make(chan []*PendingPQSidecar, 1),
+			store:     map[common.Hash]*PendingPQSidecar{},
+		}
+		peer, errc := newTestPeer("unreq-resp", BEACON4, backend)
+		defer peer.close()
+
+		wantHash := common.HexToHash("0x1111")
+		go func() {
+			msg, err := peer.app.ReadMsg()
+			if err != nil {
+				return
+			}
+			defer msg.Discard()
+			var req GetPendingPQSidecarsPacket
+			if err := msg.Decode(&req); err != nil {
+				return
+			}
+			// Reply with a different, unrequested payload hash.
+			rogue := &PendingPQSidecar{
+				Epoch:   1,
+				Context: bytes.Repeat([]byte{0x22}, 68),
+				AuthSig: bytes.Repeat([]byte{0x33}, 65),
+				Raw:     []byte("unrequested-rogue-sidecar"),
+			}
+			_ = p2p.Send(peer.app, PendingPQSidecarsMsg, &PendingPQSidecarsPacket{
+				RequestId:                 req.RequestId,
+				PendingPQSidecarsResponse: PendingPQSidecarsResponse{rogue},
+			})
+		}()
+
+		if err := peer.Peer.RequestPendingPQSidecars([]common.Hash{wantHash}); err != nil {
+			t.Fatalf("RequestPendingPQSidecars: %v", err)
+		}
+		select {
+		case err := <-errc:
+			if err == nil {
+				t.Fatal("expected error for unrequested sidecar hash")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for unrequested sidecar rejection")
+		}
+	})
 }
 
 func TestCommitWitnessBeacon4Roundtrip(t *testing.T) {

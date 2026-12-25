@@ -3,6 +3,7 @@ package beacon
 import (
 	"fmt"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/p2p/tracker"
@@ -199,10 +200,15 @@ func handlePendingBlobs(backend Backend, msg Decoder, peer *Peer) error {
 	return backend.Handle(peer, res)
 }
 
+const maxNewPQSidecarHashes = 256
+
 func handleNewPQSidecarHashes(backend Backend, msg Decoder, peer *Peer) error {
 	ann := new(NewPQSidecarHashesPacket)
 	if err := msg.Decode(ann); err != nil {
 		return fmt.Errorf("%w: message %v: %v", errDecode, msg, err)
+	}
+	if len(*ann) > maxNewPQSidecarHashes {
+		return fmt.Errorf("%w: too many PQ sidecar hashes announced: %d > %d", errDecode, len(*ann), maxNewPQSidecarHashes)
 	}
 	for _, h := range *ann {
 		peer.markPQSidecar(h)
@@ -224,12 +230,6 @@ func handlePendingPQSidecars(backend Backend, msg Decoder, peer *Peer) error {
 	if err := msg.Decode(res); err != nil {
 		return fmt.Errorf("%w: message %v: %v", errDecode, msg, err)
 	}
-	for i, sc := range res.PendingPQSidecarsResponse {
-		if sc == nil {
-			return fmt.Errorf("%w: pq sidecar %d is nil", errDecode, i)
-		}
-		peer.markPQSidecar(sc.Hash())
-	}
 	tresp := tracker.Response{
 		ID:      res.RequestId,
 		MsgCode: PendingPQSidecarsMsg,
@@ -237,6 +237,25 @@ func handlePendingPQSidecars(backend Backend, msg Decoder, peer *Peer) error {
 	}
 	if err := peer.tracker.Fulfil(tresp); err != nil {
 		return fmt.Errorf("PendingPQSidecars: %w", err)
+	}
+	reqSet := peer.consumePQSidecarReq(res.RequestId)
+	if len(res.PendingPQSidecarsResponse) > len(reqSet) {
+		return fmt.Errorf("%w: unsolicited PQ sidecar count %d > requested %d", errDecode, len(res.PendingPQSidecarsResponse), len(reqSet))
+	}
+	seen := make(map[common.Hash]struct{}, len(res.PendingPQSidecarsResponse))
+	for i, sc := range res.PendingPQSidecarsResponse {
+		if sc == nil {
+			return fmt.Errorf("%w: pq sidecar %d is nil", errDecode, i)
+		}
+		h := sc.Hash()
+		if _, requested := reqSet[h]; !requested {
+			return fmt.Errorf("%w: unrequested PQ sidecar %s", errDecode, h.Hex())
+		}
+		if _, dup := seen[h]; dup {
+			return fmt.Errorf("%w: duplicate PQ sidecar %s", errDecode, h.Hex())
+		}
+		seen[h] = struct{}{}
+		peer.markPQSidecar(h)
 	}
 	log.Debug("Receive PendingPQSidecars response", "from", peer.id, "requestId", res.RequestId, "sidecars", len(res.PendingPQSidecarsResponse))
 	return backend.Handle(peer, res)

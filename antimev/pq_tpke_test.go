@@ -159,10 +159,17 @@ func TestPQEnvelopeEndToEndAndSidecarPool(t *testing.T) {
 	require.True(t, pool.Has(verifiedHash))
 	require.Equal(t, 1, pool.AccountCount(sender))
 
+	// Zero sender address must never bypass per-account quotas.
+	require.False(t, pool.CanAcceptAccount(common.Address{}))
+	require.ErrorIs(t, pool.Add(&PQSidecarEntry{Hash: common.HexToHash("0x99"), Sender: common.Address{}, Raw: []byte{1}, Envelope: env}), ErrInvalidPQEnvelope)
+
 	// Enforce per-account quota (maxPerAccount = 2).
 	h2 := common.HexToHash("0x02")
 	h3 := common.HexToHash("0x03")
-	require.NoError(t, pool.Add(&PQSidecarEntry{Hash: h2, Sender: sender, Raw: []byte{1}, Envelope: env}))
+	require.NoError(t, pool.Add(&PQSidecarEntry{Hash: h2, Sender: sender, AuthSig: []byte{0xaa, 0xbb}, Raw: []byte{1}, Envelope: env}))
+	gotH2, okH2 := pool.Get(h2)
+	require.True(t, okH2)
+	require.Equal(t, []byte{0xaa, 0xbb}, gotH2.AuthSig)
 	require.False(t, pool.CanAcceptAccount(sender))
 	require.ErrorIs(t, pool.Add(&PQSidecarEntry{Hash: h3, Sender: sender, Raw: []byte{1}, Envelope: env}), ErrPQSidecarAccountQuotaExceeded)
 

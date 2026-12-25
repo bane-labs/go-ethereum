@@ -61,11 +61,12 @@ type Peer struct {
 	queuedBlocks    chan *blockPropagation // Queue of blocks to broadcast to the peer
 	queuedBlockAnns chan *types.Block      // Queue of blocks to announce to the peer
 
-	blobSync          bool             // Enable blob sidecar synchronization
-	knownBlobs        *knownCache      // Set of blob hashes known to be known by this peer
-	blobRootAnnounce  chan common.Hash // Channel used to queue blobs block hash announcement requests
-	knownPQSidecars   *knownCache      // Set of PQ sidecar hashes known to be held by this peer
-	pqSidecarAnnounce chan common.Hash // Channel used to queue pending PQ sidecar hash announcements
+	blobSync          bool                                // Enable blob sidecar synchronization
+	knownBlobs        *knownCache                         // Set of blob hashes known to be known by this peer
+	blobRootAnnounce  chan common.Hash                    // Channel used to queue blobs block hash announcement requests
+	knownPQSidecars   *knownCache                         // Set of PQ sidecar hashes known to be held by this peer
+	pqSidecarAnnounce chan common.Hash                    // Channel used to queue pending PQ sidecar hash announcements
+	pqSidecarReqs     map[uint64]map[common.Hash]struct{} // In-flight GetPendingPQSidecars request hash sets keyed by RequestId
 
 	reqDispatch chan *request  // Dispatch channel to send requests and track then until fulfillment
 	reqCancel   chan *cancel   // Dispatch channel to cancel pending requests and untrack them
@@ -81,22 +82,23 @@ func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter) *Peer {
 	cap := p2p.Cap{Name: ProtocolName, Version: version}
 	id := p.ID().String()
 	peer := &Peer{
-		id:               id,
-		Peer:             p,
-		rw:               rw,
-		version:          version,
-		tracker:          tracker.New(cap, id, 5*time.Minute),
-		knownBlocks:      newKnownCache(maxKnownBlocks),
-		queuedBlocks:     make(chan *blockPropagation, maxQueuedBlocks),
-		queuedBlockAnns:  make(chan *types.Block, maxQueuedBlockAnns),
+		id:                id,
+		Peer:              p,
+		rw:                rw,
+		version:           version,
+		tracker:           tracker.New(cap, id, 5*time.Minute),
+		knownBlocks:       newKnownCache(maxKnownBlocks),
+		queuedBlocks:      make(chan *blockPropagation, maxQueuedBlocks),
+		queuedBlockAnns:   make(chan *types.Block, maxQueuedBlockAnns),
 		knownBlobs:        newKnownCache(maxKnownBlobs),
 		blobRootAnnounce:  make(chan common.Hash, blobBufferSize),
 		knownPQSidecars:   newKnownCache(maxKnownPQSidecars),
 		pqSidecarAnnounce: make(chan common.Hash, pqSidecarAnnounceBufferSize),
-		reqDispatch:      make(chan *request),
-		reqCancel:        make(chan *cancel),
-		resDispatch:      make(chan *response),
-		term:             make(chan struct{}),
+		pqSidecarReqs:     make(map[uint64]map[common.Hash]struct{}),
+		reqDispatch:       make(chan *request),
+		reqCancel:         make(chan *cancel),
+		resDispatch:       make(chan *response),
+		term:              make(chan struct{}),
 	}
 	go peer.broadcastBlocks()
 	go peer.announceBlobRoot()
@@ -397,19 +399,54 @@ func (p *Peer) RequestPendingPQSidecars(hashes []common.Hash) error {
 	if p.version < BEACON4 || len(hashes) == 0 {
 		return nil
 	}
-	p.Log().Debug("Fetching batch of pending PQ sidecars", "count", len(hashes))
+	// Deduplicate requested hashes and record them for response validation.
+	dedup := make([]common.Hash, 0, len(hashes))
+	reqSet := make(map[common.Hash]struct{}, len(hashes))
+	for _, h := range hashes {
+		if _, dup := reqSet[h]; dup {
+			continue
+		}
+		reqSet[h] = struct{}{}
+		dedup = append(dedup, h)
+	}
+	p.Log().Debug("Fetching batch of pending PQ sidecars", "count", len(dedup))
 	id := rand.Uint64()
 
-	p.tracker.Track(tracker.Request{
+	if err := p.tracker.Track(tracker.Request{
 		ID:       id,
 		ReqCode:  GetPendingPQSidecarsMsg,
 		RespCode: PendingPQSidecarsMsg,
-		Size:     len(hashes),
-	})
-	return p2p.Send(p.rw, GetPendingPQSidecarsMsg, &GetPendingPQSidecarsPacket{
+		Size:     len(dedup),
+	}); err != nil {
+		return err
+	}
+	p.lock.Lock()
+	if len(p.pqSidecarReqs) >= 256 {
+		// Defensive bound against timed-out requests accumulating in memory.
+		clear(p.pqSidecarReqs)
+	}
+	p.pqSidecarReqs[id] = reqSet
+	p.lock.Unlock()
+
+	if err := p2p.Send(p.rw, GetPendingPQSidecarsMsg, &GetPendingPQSidecarsPacket{
 		RequestId:                   id,
-		GetPendingPQSidecarsRequest: hashes,
-	})
+		GetPendingPQSidecarsRequest: dedup,
+	}); err != nil {
+		p.lock.Lock()
+		delete(p.pqSidecarReqs, id)
+		p.lock.Unlock()
+		return err
+	}
+	return nil
+}
+
+// consumePQSidecarReq removes and returns the requested hash set for reqID.
+func (p *Peer) consumePQSidecarReq(reqID uint64) map[common.Hash]struct{} {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	reqSet := p.pqSidecarReqs[reqID]
+	delete(p.pqSidecarReqs, reqID)
+	return reqSet
 }
 
 // ReplyPendingPQSidecars responds to a GetPendingPQSidecars request.
