@@ -267,6 +267,12 @@ func (b *Beacon) CanAcceptPQSidecarAccount(sender common.Address) bool {
 	return b.miner.CanAcceptPQSidecarAccount(sender)
 }
 
+// ReservePQSidecarAccount atomically reserves an in-flight per-account quota
+// slot prior to MPCitH-VE proof verification.
+func (b *Beacon) ReservePQSidecarAccount(sender common.Address) (func(), bool) {
+	return b.miner.ReservePQSidecarAccount(sender)
+}
+
 // NotifyPQSidecar stores a verified PQ envelope sidecar (e.g. from RPC upload)
 // and notifies consensus subscribers waiting for it.
 func (b *Beacon) NotifyPQSidecar(entry *antimev.PQSidecarEntry) error {

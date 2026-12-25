@@ -172,6 +172,12 @@ func (miner *Miner) CanAcceptPQSidecarAccount(sender common.Address) bool {
 	return miner.pqSidecarPool.CanAcceptAccount(sender)
 }
 
+// ReservePQSidecarAccount atomically reserves an in-flight per-account quota
+// slot prior to MPCitH-VE proof verification.
+func (miner *Miner) ReservePQSidecarAccount(sender common.Address) (func(), bool) {
+	return miner.pqSidecarPool.ReserveAccount(sender)
+}
+
 // NotifyPQSidecar caches a single verified PQ sidecar (e.g. from RPC upload)
 // and notifies consensus subscribers if they are waiting on it.
 func (miner *Miner) NotifyPQSidecar(entry *antimev.PQSidecarEntry) error {

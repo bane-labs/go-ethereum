@@ -177,6 +177,18 @@ func TestPQEnvelopeEndToEndAndSidecarPool(t *testing.T) {
 	pool.Remove(h2)
 	require.True(t, pool.CanAcceptAccount(sender))
 
+	// ReserveAccount atomically closes per-account quota TOCTOU and releases idempotently.
+	_, okZero := pool.ReserveAccount(common.Address{})
+	require.False(t, okZero)
+	rel, okRes := pool.ReserveAccount(sender)
+	require.True(t, okRes)
+	require.False(t, pool.CanAcceptAccount(sender))
+	_, okSecond := pool.ReserveAccount(sender)
+	require.False(t, okSecond)
+	rel()
+	rel() // idempotent
+	require.True(t, pool.CanAcceptAccount(sender))
+
 	// 5 of 7 committee members produce decryption shares and aggregate using cache.
 	shares := make([]pqtpke.VerifiableDecryptionShare, 0, threshold)
 	for i := 0; i < threshold; i++ {

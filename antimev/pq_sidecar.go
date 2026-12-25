@@ -51,6 +51,7 @@ type PQSidecarPool struct {
 	entries       map[common.Hash]*list.Element
 	lru           *list.List
 	bySender      map[common.Address]map[common.Hash]struct{}
+	inFlight      map[common.Address]int
 	now           func() time.Time
 }
 
@@ -72,12 +73,13 @@ func NewPQSidecarPool(maxEntries, maxPerAccount int, ttl time.Duration) *PQSidec
 		entries:       make(map[common.Hash]*list.Element),
 		lru:           list.New(),
 		bySender:      make(map[common.Address]map[common.Hash]struct{}),
+		inFlight:      make(map[common.Address]int),
 		now:           time.Now,
 	}
 }
 
-// CanAcceptAccount checks whether sender still has spare unmined sidecar quota.
-// Intended to be called before expensive VerifyEnvelopeProof work on RPC/P2P ingress.
+// CanAcceptAccount checks whether sender still has spare unmined sidecar quota
+// (counting both cached and in-flight entries).
 // Zero address is always rejected so attackers cannot bypass per-account quotas.
 func (p *PQSidecarPool) CanAcceptAccount(sender common.Address) bool {
 	if sender == (common.Address{}) {
@@ -89,7 +91,35 @@ func (p *PQSidecarPool) CanAcceptAccount(sender common.Address) bool {
 	if p.maxPerAccount <= 0 {
 		return true
 	}
-	return len(p.bySender[sender]) < p.maxPerAccount
+	return len(p.bySender[sender])+p.inFlight[sender] < p.maxPerAccount
+}
+
+// ReserveAccount atomically reserves one per-account sidecar quota slot before
+// expensive MPCitH-VE proof verification, closing the concurrent TOCTOU window.
+// Callers MUST invoke the returned release function once verification completes.
+func (p *PQSidecarPool) ReserveAccount(sender common.Address) (func(), bool) {
+	if sender == (common.Address{}) {
+		return nil, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.purgeExpiredLocked(p.now())
+	if p.maxPerAccount > 0 && len(p.bySender[sender])+p.inFlight[sender] >= p.maxPerAccount {
+		return nil, false
+	}
+	p.inFlight[sender]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.inFlight[sender] <= 1 {
+				delete(p.inFlight, sender)
+			} else {
+				p.inFlight[sender]--
+			}
+		})
+	}, true
 }
 
 // Has returns true if hash is present in the pool and not expired.

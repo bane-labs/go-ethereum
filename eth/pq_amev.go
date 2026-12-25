@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"runtime"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/antimev"
@@ -19,12 +21,19 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
+const (
+	pqVerifyFailCooldown = 10 * time.Second
+	pqFailMapMaxEntries  = 4096
+)
+
 var (
 	errPQAMEVNotActive     = errors.New("post-quantum Anti-MEV fork is not active")
 	errPQCommitteeNotReady = errors.New("post-quantum committee keys are not ready")
 	errPQSenderBlacklisted = errors.New("sender is blacklisted by policy")
 	errPQInsufficientFunds = errors.New("insufficient balance for PQ envelope fee")
 	errPQNonceTooLow       = errors.New("PQ envelope nonce too low")
+	errPQUploadCooldown    = errors.New("sender temporarily rate-limited after failed PQ proof")
+	errPQUploadBusy        = errors.New("PQ proof verification queue busy, retry later")
 	// errPQPeerMisbehavior marks cryptographic or structural sidecar violations
 	// that an honest peer would never send, triggering peer disconnection on P2P ingress.
 	errPQPeerMisbehavior = errors.New("malicious PQ sidecar payload")
@@ -50,18 +59,6 @@ func (b *EthAPIBackend) callSystemView(ctx context.Context, contract common.Addr
 		return nil, res.Err
 	}
 	return contractABI.Unpack(method, res.ReturnData)
-}
-
-func (b *EthAPIBackend) getPQRound(ctx context.Context) (uint32, error) {
-	roundOut, err := b.callSystemView(ctx, systemcontracts.KeyManagementProxyHash, systemcontracts.KeyManagementABIBasic, "roundNumber")
-	if err != nil || len(roundOut) == 0 {
-		return 0, fmt.Errorf("failed to query roundNumber: %w", err)
-	}
-	roundBig, ok := roundOut[0].(*big.Int)
-	if !ok {
-		return 0, errors.New("unexpected roundNumber type")
-	}
-	return uint32(roundBig.Uint64()), nil
 }
 
 func (b *EthAPIBackend) getNextEpochStartHeight(ctx context.Context) uint64 {
@@ -107,16 +104,79 @@ func (b *EthAPIBackend) getPQCommitteeByRound(ctx context.Context, round uint32)
 	return comm, nil
 }
 
+func (b *EthAPIBackend) acquirePQVerifySem(ctx context.Context) (func(), error) {
+	b.pqVerifySemOnce.Do(func() {
+		capN := runtime.NumCPU() / 2
+		if capN < 2 {
+			capN = 2
+		}
+		if capN > 8 {
+			capN = 8
+		}
+		b.pqVerifySem = make(chan struct{}, capN)
+	})
+	select {
+	case b.pqVerifySem <- struct{}{}:
+		return func() { <-b.pqVerifySem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+		return nil, errPQUploadBusy
+	}
+}
+
+func (b *EthAPIBackend) isPQSenderInCooldown(sender common.Address) bool {
+	b.pqFailMu.Lock()
+	defer b.pqFailMu.Unlock()
+	if b.pqFailUntil == nil {
+		return false
+	}
+	until, ok := b.pqFailUntil[sender]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(b.pqFailUntil, sender)
+		return false
+	}
+	return true
+}
+
+func (b *EthAPIBackend) recordPQVerifyFailure(sender common.Address) {
+	now := time.Now()
+	b.pqFailMu.Lock()
+	defer b.pqFailMu.Unlock()
+	if b.pqFailUntil == nil {
+		b.pqFailUntil = make(map[common.Address]time.Time)
+	}
+	if len(b.pqFailUntil) >= pqFailMapMaxEntries {
+		for addr, until := range b.pqFailUntil {
+			if now.After(until) {
+				delete(b.pqFailUntil, addr)
+			}
+		}
+		if len(b.pqFailUntil) >= pqFailMapMaxEntries {
+			clear(b.pqFailUntil)
+		}
+	}
+	b.pqFailUntil[sender] = now.Add(pqVerifyFailCooldown)
+}
+
 // PQCommittee implements eth_pqCommittee.
 func (b *EthAPIBackend) PQCommittee(ctx context.Context) (*antimev.PQCommitteeInfo, error) {
 	head := b.CurrentHeader()
 	if head == nil || !b.ChainConfig().IsNeoXPQAMEV(head.Number) {
 		return nil, errPQAMEVNotActive
 	}
-	currentRound, err := b.getPQRound(ctx)
+	stateDb, err := b.eth.blockchain.State()
 	if err != nil {
 		return nil, err
 	}
+	roundBig := stateDb.GetState(systemcontracts.KeyManagementProxyHash, common.Hash{}).Big()
+	if roundBig.Sign() <= 0 {
+		return nil, errPQCommitteeNotReady
+	}
+	currentRound := uint32(roundBig.Uint64())
 	currentCommittee, err := b.getPQCommitteeByRound(ctx, currentRound)
 	if err != nil {
 		return nil, err
@@ -209,8 +269,9 @@ func (b *EthAPIBackend) precheckPQSidecar(raw []byte, envCtx pqtpke.EnvelopeCont
 }
 
 // UploadPQEnvelope implements eth_uploadPQEnvelope with pre-authentication
-// (signature, StateDB blacklist/balance/nonce, epoch, and per-account sidecar quota)
-// BEFORE executing MPCitH-VE verification.
+// (signature, StateDB blacklist/balance/nonce, epoch, atomic per-account quota
+// reservation, failed-proof cooldown, and global concurrency cap) BEFORE
+// executing MPCitH-VE verification.
 func (b *EthAPIBackend) UploadPQEnvelope(ctx context.Context, args antimev.UploadPQEnvelopeArgs) (common.Hash, error) {
 	if b.eth.beacon == nil {
 		return common.Hash{}, errPQCommitteeNotReady
@@ -222,10 +283,28 @@ func (b *EthAPIBackend) UploadPQEnvelope(ctx context.Context, args antimev.Uploa
 		}
 	}
 
+	if b.isPQSenderInCooldown(args.Sender) {
+		return common.Hash{}, errPQUploadCooldown
+	}
+
 	envCtx := antimev.BuildPQEnvelopeContext(args.Epoch, args.GasLimit, args.InnerTxHash, args.Sender, uint64(args.Nonce))
 	if _, err := b.precheckPQSidecar(args.Sidecar, envCtx, args.AuthSig); err != nil {
 		return common.Hash{}, err
 	}
+
+	// Atomically reserve a per-account in-flight slot to close concurrent quota TOCTOU.
+	releaseAcct, ok := b.eth.beacon.ReservePQSidecarAccount(args.Sender)
+	if !ok {
+		return common.Hash{}, antimev.ErrPQSidecarAccountQuotaExceeded
+	}
+	defer releaseAcct()
+
+	// Cap global concurrent MPCitH-VE proof verifications across RPC uploads.
+	releaseSem, err := b.acquirePQVerifySem(ctx)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer releaseSem()
 
 	// Verify 168-bit MPCitH-VE + Rain-8 proof bound to EnvelopeContext.
 	committee, err := b.getPQCommitteeByRound(ctx, args.Epoch)
@@ -234,6 +313,7 @@ func (b *EthAPIBackend) UploadPQEnvelope(ctx context.Context, args antimev.Uploa
 	}
 	env, cache, verifiedHash, err := antimev.PQVerifySidecar(committee, args.Sidecar, envCtx)
 	if err != nil {
+		b.recordPQVerifyFailure(args.Sender)
 		return common.Hash{}, err
 	}
 	rawCopy := make([]byte, len(args.Sidecar))

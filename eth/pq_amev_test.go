@@ -1,6 +1,7 @@
 package eth
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"errors"
 	"math/big"
@@ -9,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/antimev"
 	beaconImpl "github.com/ethereum/go-ethereum/beacon/impl"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -208,5 +210,129 @@ func TestVerifyInboundPQSidecarHardening(t *testing.T) {
 	bc.Config().NeoXPQAMEVBlock = big.NewInt(999)
 	if _, err := e.verifyInboundPQSidecar(validPkt); !errors.Is(err, errPQAMEVNotActive) || errors.Is(err, errPQPeerMisbehavior) {
 		t.Fatalf("inactive fork expected soft errPQAMEVNotActive, got %v", err)
+	}
+}
+
+func TestUploadPQEnvelopeRateLimitAndTOCTOU(t *testing.T) {
+	var seed [pqtpke.MasterSeedSize]byte
+	seed[0] = 0x22
+	pk, _ := pqtpke.DeriveKeypair(seed)
+	committee, err := pqtpke.NewCommitteePublicKey(1, []pqtpke.NodePublicKey{{ID: 1, KEMPK: pqtpke.PackPublicKey(pk)}})
+	if err != nil {
+		t.Fatalf("NewCommitteePublicKey: %v", err)
+	}
+
+	userKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	userAddr := crypto.PubkeyToAddress(userKey.PublicKey)
+
+	const currentRound = uint32(2)
+	zeroTime := uint64(0)
+	cfg := *params.TestChainConfig
+	cfg.ShanghaiTime = &zeroTime
+	cfg.NeoXDKGBlock = big.NewInt(0)
+	cfg.NeoXAMEVBlock = big.NewInt(0)
+	cfg.NeoXPQAMEVBlock = big.NewInt(0)
+
+	gspec := &core.Genesis{
+		Config: &cfg,
+		Alloc: types.GenesisAlloc{
+			userAddr: {Balance: new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))},
+			systemcontracts.KeyManagementProxyHash: {
+				Balance: big.NewInt(0),
+				Storage: map[common.Hash]common.Hash{
+					{}: common.BigToHash(big.NewInt(int64(currentRound))),
+				},
+			},
+			systemcontracts.PolicyProxyHash: {
+				Balance: big.NewInt(0),
+				Storage: map[common.Hash]common.Hash{
+					systemcontracts.GetBaseFeeStateHash():      common.BigToHash(big.NewInt(1_000_000_000)),
+					systemcontracts.GetMinGasTipCapStateHash(): common.BigToHash(big.NewInt(1_000_000_000)),
+					systemcontracts.GetEnvelopeFeeStateHash():  common.BigToHash(big.NewInt(1_000_000_000)),
+				},
+			},
+		},
+	}
+
+	db := rawdb.NewMemoryDatabase()
+	bc, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), nil)
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer bc.Stop()
+
+	e := &Ethereum{blockchain: bc}
+	e.beacon = beaconImpl.New(e, nopSyncDownloader{}, nil, common.Address{}, nil, nil, nil)
+	defer e.beacon.Close()
+	e.APIBackend = &EthAPIBackend{
+		eth: e,
+		pqCommitteeCache: map[uint32]*pqtpke.CommitteePublicKey{
+			currentRound: committee,
+		},
+	}
+
+	_, rawSidecar, sidecarHash, _, envCtx, err := antimev.PQEncryptTx(committee, currentRound, antimev.MinEncryptedGasLimit, userAddr, 0, []byte("inner"))
+	if err != nil {
+		t.Fatalf("PQEncryptTx: %v", err)
+	}
+	sig, err := crypto.Sign(antimev.PQUploadAuthDigest(currentRound, sidecarHash).Bytes(), userKey)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	validArgs := antimev.UploadPQEnvelopeArgs{
+		Epoch:       currentRound,
+		GasLimit:    antimev.MinEncryptedGasLimit,
+		InnerTxHash: common.Hash(envCtx.InnerTxHash),
+		Sender:      userAddr,
+		Nonce:       hexutil.Uint64(0),
+		AuthSig:     sig,
+		Sidecar:     rawSidecar,
+	}
+
+	// 1. Holding all per-account in-flight reservations blocks concurrent UploadPQEnvelope (no TOCTOU).
+	releases := make([]func(), 0, antimev.DefaultPQSidecarMaxPerAccount)
+	for i := 0; i < antimev.DefaultPQSidecarMaxPerAccount; i++ {
+		rel, ok := e.beacon.ReservePQSidecarAccount(userAddr)
+		if !ok {
+			t.Fatalf("ReservePQSidecarAccount %d failed unexpectedly", i)
+		}
+		releases = append(releases, rel)
+	}
+	if _, err := e.APIBackend.UploadPQEnvelope(context.Background(), validArgs); !errors.Is(err, antimev.ErrPQSidecarAccountQuotaExceeded) {
+		t.Fatalf("expected ErrPQSidecarAccountQuotaExceeded with full in-flight reservations, got %v", err)
+	}
+	for _, rel := range releases {
+		rel()
+	}
+
+	// 2. Full global verification semaphore returns errPQUploadBusy immediately.
+	e.APIBackend.pqVerifySemOnce.Do(func() {
+		e.APIBackend.pqVerifySem = make(chan struct{}, 1)
+	})
+	e.APIBackend.pqVerifySem <- struct{}{}
+	if _, err := e.APIBackend.UploadPQEnvelope(context.Background(), validArgs); !errors.Is(err, errPQUploadBusy) {
+		t.Fatalf("expected errPQUploadBusy when semaphore full, got %v", err)
+	}
+	<-e.APIBackend.pqVerifySem
+
+	// 3. Signed tampered proof fails verification and enforces failed-proof cooldown on retry.
+	badRaw := append([]byte(nil), rawSidecar...)
+	badRaw[len(badRaw)-1] ^= 0xff
+	badHash := antimev.ComputePQSidecarHash(badRaw)
+	badSig, err := crypto.Sign(antimev.PQUploadAuthDigest(currentRound, badHash).Bytes(), userKey)
+	if err != nil {
+		t.Fatalf("Sign(badRaw): %v", err)
+	}
+	badArgs := validArgs
+	badArgs.AuthSig = badSig
+	badArgs.Sidecar = badRaw
+	if _, err := e.APIBackend.UploadPQEnvelope(context.Background(), badArgs); err == nil {
+		t.Fatal("expected tampered proof upload to fail")
+	}
+	if _, err := e.APIBackend.UploadPQEnvelope(context.Background(), validArgs); !errors.Is(err, errPQUploadCooldown) {
+		t.Fatalf("expected errPQUploadCooldown immediately after failed proof, got %v", err)
 	}
 }

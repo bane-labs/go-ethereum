@@ -63,6 +63,11 @@ type EthAPIBackend struct {
 
 	pqCommitteeMu    sync.RWMutex
 	pqCommitteeCache map[uint32]*pqtpke.CommitteePublicKey
+
+	pqVerifySemOnce sync.Once
+	pqVerifySem     chan struct{}
+	pqFailMu        sync.Mutex
+	pqFailUntil     map[common.Address]time.Time
 }
 
 // ChainConfig returns the active chain configuration.
