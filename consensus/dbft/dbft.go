@@ -277,6 +277,7 @@ type DBFT struct {
 
 	// chain and mempool instances needed for proper dBFT callbacks functioning.
 	chain        ChainHeaderReader
+	beacon       Beacon
 	pendingCache beaconCache
 
 	// signerConfig is a types.Signer used to retrieve transactions signer
@@ -361,7 +362,7 @@ func New(chainCfg *params.ChainConfig, db ethdb.Database) (*DBFT, error) {
 		blobEvents:      make(chan []common.Hash, blobSubCap),
 		pqSidecarEvents: make(chan []common.Hash, blobSubCap),
 		chainHeadEvents: make(chan core.ChainHeadEvent, 2),
-		syncingEvents:   make(chan bool, 2),
+		syncingEvents:   make(chan bool, 16),
 
 		quit: make(chan struct{}),
 
@@ -1768,12 +1769,9 @@ func (c *DBFT) WithBeacon(beacon Beacon, syncing SyncingFn) {
 	c.scope.Track(c.blockFeed.Subscribe(beacon.BlockBroadcaster()))
 	// The callback to request a new block proposal for view change.
 	c.refreshProposal = beacon.RefreshPendingPayload
-	// The channel to receive verified blob parts from CL.
-	c.blobSub = beacon.SubscribeBlobEvents(c.blobEvents)
-	// The channel to receive verified PQ envelope sidecars from CL.
-	c.pqSidecarSub = beacon.SubscribePQSidecarEvents(c.pqSidecarEvents)
-	// The direct checker of miner working state.
-	c.syncingSub = beacon.SubscribeSyncingEvents(c.syncingEvents)
+	// Defer event feed subscriptions until Start launches eventLoop so
+	// non-mining nodes and pre-Start sync retries cannot block feed senders.
+	c.beacon = beacon
 	c.syncing = syncing
 	// The cache reader to check pending payloads and their status.
 	c.pendingCache = beacon
@@ -2612,8 +2610,13 @@ func (c *DBFT) Start(chain ChainHeaderReader, inserter ChainInsertFn, fs FSWrite
 			}
 		}
 
-		// Subscribe for minted blocks.
+		// Subscribe for minted blocks and beacon events right before eventLoop starts.
 		c.chainHeadSub = c.chain.SubscribeChainHeadEvent(c.chainHeadEvents)
+		if c.beacon != nil {
+			c.blobSub = c.beacon.SubscribeBlobEvents(c.blobEvents)
+			c.pqSidecarSub = c.beacon.SubscribePQSidecarEvents(c.pqSidecarEvents)
+			c.syncingSub = c.beacon.SubscribeSyncingEvents(c.syncingEvents)
+		}
 
 		log.Info("Starting dBFT engine",
 			"last height", c.lastIndex,
@@ -2902,11 +2905,15 @@ events:
 		}
 	}
 	c.chainHeadSub.Unsubscribe()
-	c.blobSub.Unsubscribe()
+	if c.blobSub != nil {
+		c.blobSub.Unsubscribe()
+	}
 	if c.pqSidecarSub != nil {
 		c.pqSidecarSub.Unsubscribe()
 	}
-	c.syncingSub.Unsubscribe()
+	if c.syncingSub != nil {
+		c.syncingSub.Unsubscribe()
+	}
 	c.eventLoopRunning.Store(false)
 	log.Info("dBFT event loop stopped")
 }

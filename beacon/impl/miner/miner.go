@@ -143,8 +143,11 @@ func (miner *Miner) NotifyBlobs(bundle *engine.BlobsBundle) {
 	if miner.blobFilter != nil {
 		hashes = miner.blobFilter(hashes)
 	}
-	miner.blobFeed.Send(hashes)
+	if len(hashes) == 0 {
+		return
+	}
 	miner.worker.cacheBlobs(hashes, bundle)
+	miner.blobFeed.Send(hashes)
 }
 
 // HasPQSidecar reports whether a single PQ envelope sidecar hash is cached.
