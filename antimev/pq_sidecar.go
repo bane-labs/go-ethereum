@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto/pqtpke"
 )
 
@@ -256,6 +257,61 @@ func (p *PQSidecarPool) RemoveBatch(hashes []common.Hash) {
 		if el, ok := p.entries[h]; ok {
 			p.removeElementLocked(el)
 		}
+	}
+}
+
+// RemoveConfirmed evicts sidecars whose corresponding V2 envelope or decrypted
+// inner transaction was confirmed in txs, releasing per-account quota on all
+// nodes (including non-consensus RPC nodes) via ChainHeadEvent.
+func (p *PQSidecarPool) RemoveConfirmed(txs types.Transactions, signer types.Signer) {
+	if len(txs) == 0 {
+		return
+	}
+	p.mu.RLock()
+	if len(p.entries) == 0 {
+		p.mu.RUnlock()
+		return
+	}
+	p.mu.RUnlock()
+
+	var (
+		sidecarHashes = make(map[common.Hash]struct{})
+		innerHashes   = make(map[common.Hash]struct{}, len(txs))
+		maxNonce      = make(map[common.Address]uint64)
+	)
+	for _, tx := range txs {
+		if tx == nil {
+			continue
+		}
+		innerHashes[tx.Hash()] = struct{}{}
+		if hdr, err := DecodeEnvelopeV2(tx); err == nil {
+			sidecarHashes[hdr.SidecarHash] = struct{}{}
+		}
+		if signer != nil {
+			if sender, err := types.Sender(signer, tx); err == nil {
+				if prev, ok := maxNonce[sender]; !ok || tx.Nonce() > prev {
+					maxNonce[sender] = tx.Nonce()
+				}
+			}
+		}
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for h := range sidecarHashes {
+		if el, ok := p.entries[h]; ok {
+			p.removeElementLocked(el)
+		}
+	}
+	for el := p.lru.Back(); el != nil; {
+		prev := el.Prev()
+		entry := el.Value.(*PQSidecarEntry)
+		if _, ok := innerHashes[common.Hash(entry.Context.InnerTxHash)]; ok {
+			p.removeElementLocked(el)
+		} else if confirmedNonce, ok := maxNonce[entry.Sender]; ok && entry.Context.TxNonce <= confirmedNonce {
+			p.removeElementLocked(el)
+		}
+		el = prev
 	}
 }
 

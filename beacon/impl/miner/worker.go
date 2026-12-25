@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -78,25 +79,27 @@ type worker struct {
 	// Mutex to prevent parallel fork request.
 	forkMu sync.RWMutex
 
-	// Blob management
-	blobCache *blobCache
+	// Blob & PQ sidecar management
+	blobCache     *blobCache
+	pqSidecarPool *antimev.PQSidecarPool
 }
 
-func newWorker(eth Backend, rpc *rpc.Client, feeRecipient common.Address, shouldPreserve func(header *types.Header) bool) *worker {
+func newWorker(eth Backend, rpc *rpc.Client, feeRecipient common.Address, shouldPreserve func(header *types.Header) bool, pqSidecarPool *antimev.PQSidecarPool) *worker {
 	worker := &worker{
-		chainConfig:  eth.BlockChain().Config(),
-		engine:       eth.Engine(),
-		chain:        eth.BlockChain(),
-		forker:       core.NewForkChoice(eth.BlockChain(), shouldPreserve),
-		rpc:          rpc,
-		feeRecipient: feeRecipient,
-		chainHeadCh:  make(chan core.ChainHeadEvent, chainHeadChanSize),
-		newWorkCh:    make(chan *newWorkReq),
-		taskCh:       make(chan *task),
-		resultCh:     make(chan *types.Block, resultQueueSize),
-		startCh:      make(chan struct{}, 1),
-		exitCh:       make(chan struct{}),
-		blobCache:    newBlobCache(32),
+		chainConfig:   eth.BlockChain().Config(),
+		engine:        eth.Engine(),
+		chain:         eth.BlockChain(),
+		forker:        core.NewForkChoice(eth.BlockChain(), shouldPreserve),
+		rpc:           rpc,
+		feeRecipient:  feeRecipient,
+		chainHeadCh:   make(chan core.ChainHeadEvent, chainHeadChanSize),
+		newWorkCh:     make(chan *newWorkReq),
+		taskCh:        make(chan *task),
+		resultCh:      make(chan *types.Block, resultQueueSize),
+		startCh:       make(chan struct{}, 1),
+		exitCh:        make(chan struct{}),
+		blobCache:     newBlobCache(32),
+		pqSidecarPool: pqSidecarPool,
 	}
 	worker.ctx, worker.cancel = context.WithCancel(context.Background())
 
@@ -157,7 +160,13 @@ func (w *worker) newWorkLoop() {
 		case <-w.startCh: // Trigger a new build manually.
 			commit(uint64(time.Now().Unix()))
 
-		case <-w.chainHeadCh: // A new head from network, commit a miner check.
+		case ev := <-w.chainHeadCh: // A new head from network, commit a miner check.
+			if w.pqSidecarPool != nil && ev.Header != nil && w.chainConfig != nil && w.chainConfig.IsNeoXPQAMEV(ev.Header.Number) {
+				if blk := w.chain.GetBlock(ev.Header.Hash(), ev.Header.Number.Uint64()); blk != nil && len(blk.Transactions()) > 0 {
+					signer := types.MakeSigner(w.chainConfig, ev.Header.Number, ev.Header.Time)
+					w.pqSidecarPool.RemoveConfirmed(blk.Transactions(), signer)
+				}
+			}
 			commit(uint64(time.Now().Unix()))
 
 		case <-w.exitCh:

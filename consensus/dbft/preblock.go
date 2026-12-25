@@ -56,10 +56,11 @@ type PreBlock struct {
 	finalTransactions []*types.Transaction
 	// final* fields below represent information got after finalTransactions
 	// processing.
-	finalState    *state.StateDB
-	finalGASUsed  uint64
-	finalReceipts []*types.Receipt
-	finalBal      *bal.BlockAccessList
+	finalState               *state.StateDB
+	finalGASUsed             uint64
+	finalReceipts            []*types.Receipt
+	finalBal                 *bal.BlockAccessList
+	confirmedPQSidecarHashes []common.Hash
 }
 
 // envelopeCount returns the total number of parsed envelopes (V2 when isPQ, V1 otherwise).

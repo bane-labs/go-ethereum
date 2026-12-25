@@ -65,20 +65,21 @@ type Miner struct {
 
 func New(eth Backend, downloader Downloader, rpc *rpc.Client, coinbase common.Address,
 	shouldPreserve ShouldPreserveFn, blobFilter BlobFilterFn, pqSidecarFilter PQSidecarFilterFn) *Miner {
+	pqPool := antimev.NewPQSidecarPool(
+		antimev.DefaultPQSidecarMaxEntries,
+		antimev.DefaultPQSidecarMaxPerAccount,
+		antimev.DefaultPQSidecarTTL,
+	)
 	miner := &Miner{
 		backend:         eth,
 		downloader:      downloader,
 		exitCh:          make(chan struct{}),
 		startCh:         make(chan struct{}),
 		stopCh:          make(chan struct{}),
-		worker:          newWorker(eth, rpc, coinbase, shouldPreserve),
+		worker:          newWorker(eth, rpc, coinbase, shouldPreserve, pqPool),
 		blobFilter:      blobFilter,
 		pqSidecarFilter: pqSidecarFilter,
-		pqSidecarPool: antimev.NewPQSidecarPool(
-			antimev.DefaultPQSidecarMaxEntries,
-			antimev.DefaultPQSidecarMaxPerAccount,
-			antimev.DefaultPQSidecarTTL,
-		),
+		pqSidecarPool:   pqPool,
 	}
 	miner.wg.Add(1)
 	go miner.update()

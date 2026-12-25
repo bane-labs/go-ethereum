@@ -709,7 +709,7 @@ func (c *DBFT) newBlockFromContextCb(ctx *dbft.Context[common.Hash, *types.Trans
 		localSignatureBytes: nil,
 		state:               pre.finalState,
 		receipts:            pre.finalReceipts,
-		pqSidecarHashes:     collectPQSidecarHashes(pre.transactions),
+		pqSidecarHashes:     pre.confirmedPQSidecarHashes,
 	}
 }
 
@@ -1163,12 +1163,33 @@ func (c *DBFT) processMissingTransactions(req *prepareRequest) {
 	missingPQSidecars := make(map[common.Hash]struct{})
 	missingTxs := make(map[common.Hash]int)
 	isPQ := c.chain != nil && req.SealingProposal != nil && c.chain.Config().IsNeoXPQAMEV(req.SealingProposal.Number)
+	var (
+		pqRound          uint32
+		pqCommitteeReady bool
+	)
+	if isPQ && c.pendingCache != nil {
+		if c.dkgSnapshot != nil && c.dkgSnapshot.Round > 0 {
+			pqRound = uint32(c.dkgSnapshot.Round - 1)
+		}
+		var parentHeader *types.Header
+		if req.SealingProposal.Number != nil && req.SealingProposal.Number.Sign() > 0 {
+			parentNum := req.SealingProposal.Number.Uint64() - 1
+			parentHeader = c.chain.GetHeader(req.SealingProposal.ParentHash, parentNum)
+			if parentHeader != nil && c.backend != nil {
+				if onChainRound, err := getRoundNumber(c.backend, nil, parentHeader); err == nil {
+					pqRound = uint32(onChainRound)
+				}
+			}
+		}
+		pqCommitteeReady = pqRound > 0 && c.getPQCommittee(pqRound, nil, parentHeader) != nil
+	}
 	for i, tx := range req.Txs {
 		if isPQ && c.pendingCache != nil {
 			if hdr, err := antimev.DecodeEnvelopeV2(tx); err == nil {
-				// V2 PQ envelope transactions require a verified PQSidecar from the beacon
-				// client before the backup can produce decryption shares.
-				if !c.pendingCache.HasPQSidecars([]common.Hash{hdr.SidecarHash}) {
+				// Only wait for sidecars of current-round V2 envelopes when an active
+				// PQ committee exists; epoch-0, cross-epoch, or pre-committee envelopes
+				// deterministically fall back to GovReward without decryption.
+				if pqCommitteeReady && hdr.Epoch == pqRound && !c.pendingCache.HasPQSidecars([]common.Hash{hdr.SidecarHash}) {
 					missingPQSidecars[hdr.SidecarHash] = struct{}{}
 					missingTxs[tx.Hash()] = i
 				}
@@ -1351,6 +1372,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 	envCount := pre.envelopeCount()
 	if envCount == 0 {
 		pre.finalTransactions = pre.transactions
+		pre.confirmedPQSidecarHashes = collectPQSidecarHashes(pre.finalTransactions)
 	} else {
 		var decryptedTxsBytes [][]byte
 		if pre.isPQ {
@@ -1483,6 +1505,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 			j                    int
 			txx                  = make([]*types.Transaction, 0)
 			blobGasUsed          uint64
+			confirmedPQSidecars  []common.Hash
 			envelopes            = make([]*antimev.EnvelopeInfo, 0, envCount)
 			signer               = types.MakeSigner(c.chain.Config(), pre.header.Number, pre.header.Time)
 			skipAccounts         = make(map[common.Address]bool) // Record accounts have failed transactions in reconstruction.
@@ -1529,6 +1552,9 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 						blockAccessList.Merge(bal)
 						if tx.Type() == types.BlobTxType {
 							blobGasUsed += tx.BlobGas()
+						}
+						if hdr, err := antimev.DecodeEnvelopeV2(tx); err == nil {
+							confirmedPQSidecars = append(confirmedPQSidecars, hdr.SidecarHash)
 						}
 					}
 				} else {
@@ -1605,6 +1631,9 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 					Decrypted: decryptedTx,
 					Err:       nil,
 				})
+				if hdr, err := antimev.DecodeEnvelopeV2(pre.transactions[i]); err == nil {
+					confirmedPQSidecars = append(confirmedPQSidecars, hdr.SidecarHash)
+				}
 				txx = append(txx, decryptedTx)
 				receipts = append(receipts, receipt)
 				allLogs = append(allLogs, receipt.Logs...)
@@ -1633,6 +1662,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		pre.finalReceipts = receipts
 		pre.finalGASUsed = gasPool.Used()
 		pre.finalBal = blockAccessList.ToEncodingObj()
+		pre.confirmedPQSidecarHashes = confirmedPQSidecars
 		if len(envelopes) > 0 {
 			c.envelopeFeed.Send(envelopes)
 		}
