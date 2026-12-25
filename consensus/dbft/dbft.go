@@ -1422,7 +1422,8 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 			return fmt.Errorf("number of receipts mismatch: expected %d, actual %d", len(pre.transactions), len(preReceipts))
 		}
 		// No need to reinitialize static pool since it was already initialized in verifyPreBlockCb.
-		// Reset the static pool after processing all transactions.
+		// Always reset the static pool on return, including error paths.
+		defer c.staticPool.ResetStatic()
 		for i := range pre.transactions {
 			isEnvelope := j < envCount && pre.envelopeTxIndex(j) == i
 			sender, err := types.Sender(signer, pre.transactions[i])
@@ -1468,6 +1469,7 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 			if err != nil {
 				state.RevertToSnapshot(snap)
 				gasPool.Set(gp)
+				c.staticPool.RemoveStatic(decryptedTx.Hash())
 				fallbackToPreBlockTx(i, true, sender, decryptedTx, errDecryptedRejectedByEVM)
 				continue
 			} else {
@@ -1505,7 +1507,6 @@ func (c *DBFT) processPreBlockCb(b dbft.PreBlock[common.Hash, *types.Transaction
 		pre.finalGASUsed = gasPool.Used()
 		pre.finalBal = blockAccessList.ToEncodingObj()
 		c.envelopeFeed.Send(envelopes)
-		c.staticPool.ResetStatic()
 	}
 	return nil
 }

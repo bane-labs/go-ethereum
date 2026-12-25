@@ -449,6 +449,13 @@ func (pool *LegacyPool) ResetStatic() {
 	pool.pendingNonces = newNoncer(pool.currentState)
 }
 
+// RemoveStatic removes a single transaction from a static pool created by NewStatic.
+func (pool *LegacyPool) RemoveStatic(hash common.Hash) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	pool.removeTx(hash, true, true)
+}
+
 // setEmptyLists sets all transaction records of the pool to empty.
 func (pool *LegacyPool) setEmptyLists() {
 	pool.pending = make(map[common.Address]*list)
