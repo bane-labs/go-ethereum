@@ -17,8 +17,10 @@ const (
 	DefaultPQSidecarTTL = 5 * time.Minute
 	// DefaultPQSidecarMaxPerAccount limits unmined sidecars per sender to resist cache eviction attacks.
 	DefaultPQSidecarMaxPerAccount = 4
-	// MaxPQSidecarSize bounds raw PQSidecar upload/P2P payload size (512 KB).
-	MaxPQSidecarSize = 512 * 1024
+	// MaxPQSidecarSize bounds pre-parse raw PQSidecar upload/P2P payload size (9 MB),
+	// covering committee sizes up to n=255 while staying under the 10 MB P2P message cap.
+	// Per-committee exact bounds are enforced dynamically in PQVerifySidecar.
+	MaxPQSidecarSize = 9 * 1024 * 1024
 )
 
 var (

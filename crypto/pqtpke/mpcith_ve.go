@@ -167,6 +167,17 @@ func UnmarshalVerifiableDecryptionShare(data []byte) (*VerifiableDecryptionShare
 
 const rainRepProofBytes = (rainRounds-1)*32 + 32 + rainRounds*32
 
+// MaxVerifiableEnvelopeBytes returns the maximum canonical serialized byte length
+// of a VerifiableEnvelope for a (threshold, total) committee (all repetitions having
+// HiddenParty != 0).
+func MaxVerifiableEnvelopeBytes(threshold, total int) int {
+	if threshold < 1 || total < threshold || total > 255 {
+		return 0
+	}
+	perRep := 1 + MPCLogParties*MPCSeedSize + AESKeySize*threshold + rainRepProofBytes + total*VerifiableNodePackageBytes
+	return 1 + 32 + 32 + 32 + MPCRepetitions*MPCCommitSize + MPCRepetitions*perRep
+}
+
 // ProofBytes returns the exact canonical serialized byte length of the proof envelope.
 func (e *VerifiableEnvelope) ProofBytes() int {
 	total := 1 + 32 + 32 + 32 + MPCRepetitions*MPCCommitSize

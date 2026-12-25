@@ -92,8 +92,12 @@ func PQVerifySidecar(
 	if committee == nil {
 		return nil, nil, common.Hash{}, ErrNoPubKey
 	}
-	if len(rawSidecar) == 0 || len(rawSidecar) > MaxPQSidecarSize {
-		return nil, nil, common.Hash{}, fmt.Errorf("%w: %d bytes", ErrPQSidecarTooLarge, len(rawSidecar))
+	maxSize := pqtpke.MaxVerifiableEnvelopeBytes(committee.Threshold, committee.Total)
+	if maxSize == 0 || maxSize > MaxPQSidecarSize {
+		maxSize = MaxPQSidecarSize
+	}
+	if len(rawSidecar) == 0 || len(rawSidecar) > maxSize {
+		return nil, nil, common.Hash{}, fmt.Errorf("%w: %d bytes (max %d)", ErrPQSidecarTooLarge, len(rawSidecar), maxSize)
 	}
 	env, err := pqtpke.UnmarshalVerifiableEnvelope(rawSidecar, committee.Threshold, committee.Total)
 	if err != nil {
