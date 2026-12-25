@@ -173,7 +173,7 @@ func TestPQEnvelopeEndToEndAndSidecarPool(t *testing.T) {
 	// 5 of 7 committee members produce decryption shares and aggregate using cache.
 	shares := make([]pqtpke.VerifiableDecryptionShare, 0, threshold)
 	for i := 0; i < threshold; i++ {
-		share, err := kss[i].PQDecryptShare(i+1, committee, parsedEnv)
+		share, err := kss[i].PQDecryptShare(i+1, committee, extractedCtx, parsedEnv)
 		require.NoError(t, err)
 		shares = append(shares, *share)
 	}
@@ -353,7 +353,7 @@ func TestGeneratePQEncryptedTx(t *testing.T) {
 		require.NoError(t, err)
 		shares := make([]pqtpke.VerifiableDecryptionShare, 0, committee.Threshold)
 		for i := 0; i < committee.Threshold; i++ {
-			share, err := pqKss[i].PQDecryptShare(i+1, committee, parsedEnv)
+			share, err := pqKss[i].PQDecryptShare(i+1, committee, envCtx, parsedEnv)
 			require.NoError(t, err)
 			shares = append(shares, *share)
 		}

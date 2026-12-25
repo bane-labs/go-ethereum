@@ -152,7 +152,7 @@ func (p *PreBlock) setDataV2(pk dbft.PrivateKey) error {
 				sharesCurr = nil
 				break
 			}
-			share, err := ks.PQDecryptShare(nodeIDCurr, p.pqCommitteeCurr, d.entry.Envelope)
+			share, err := ks.PQDecryptShare(nodeIDCurr, p.pqCommitteeCurr, d.context, d.entry.Envelope)
 			if err != nil {
 				log.Error("failed to construct PQ decryption share for current round, skipping",
 					"round", p.dkgRound, "nodeID", nodeIDCurr, "error", err)

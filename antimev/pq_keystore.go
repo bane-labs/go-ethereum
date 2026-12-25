@@ -114,11 +114,11 @@ func (ks *PQKeyStore) PQKemPubKeyHash() (common.Hash, error) {
 
 // PQDecryptShare computes this validator's 896-byte verifiable decryption share
 // for a PQ VerifiableEnvelope using its local ML-KEM-768 private key.
-func (ks *PQKeyStore) PQDecryptShare(nodeID int, committee *pqtpke.CommitteePublicKey, env *pqtpke.VerifiableEnvelope) (*pqtpke.VerifiableDecryptionShare, error) {
+func (ks *PQKeyStore) PQDecryptShare(nodeID int, committee *pqtpke.CommitteePublicKey, txCtx pqtpke.EnvelopeContext, env *pqtpke.VerifiableEnvelope) (*pqtpke.VerifiableDecryptionShare, error) {
 	if ks == nil || ks.kemSK == nil {
 		return nil, ErrNoPrvKey
 	}
-	return pqtpke.PartialDecryptVerifiable(ks.kemSK, nodeID, committee, env)
+	return pqtpke.PartialDecryptVerifiable(ks.kemSK, nodeID, committee, txCtx, env)
 }
 
 // Load decrypts and loads the PQKeyStore from disk using password.

@@ -311,22 +311,35 @@ func (e *VerifiableEnvelope) EnvelopeHash() ([32]byte, error) {
 	return sha3.Sum256(raw), nil
 }
 
-func computeVerifiableShareMask(ss []byte) [AESKeySize]byte {
+func computeVerifiableShareMask(committeeID [32]byte, txCtx EnvelopeContext, ciphertextHash [32]byte, rep, party, nodeID int, ss []byte) [AESKeySize]byte {
 	var mask [AESKeySize]byte
+	ctxBytes := txCtx.Bytes()
+	var buf [12]byte
+	binary.BigEndian.PutUint32(buf[0:4], uint32(rep))
+	binary.BigEndian.PutUint32(buf[4:8], uint32(party))
+	binary.BigEndian.PutUint32(buf[8:12], uint32(nodeID))
 	xof := sha3.NewShake256()
-	_, _ = xof.Write([]byte("pqtpke-share-mask-v2"))
+	_, _ = xof.Write([]byte("pqtpke-share-mask-v3"))
+	_, _ = xof.Write(committeeID[:])
+	_, _ = xof.Write(ctxBytes[:])
+	_, _ = xof.Write(ciphertextHash[:])
+	_, _ = xof.Write(buf[:])
 	_, _ = xof.Write(ss)
 	_, _ = xof.Read(mask[:])
 	return mask
 }
 
-func computeMPCShareCommit(rep, party, nodeID int, share []byte) [MPCCommitSize]byte {
+func computeMPCShareCommit(committeeID [32]byte, txCtx EnvelopeContext, ciphertextHash [32]byte, rep, party, nodeID int, share []byte) [MPCCommitSize]byte {
 	h := sha3.New384()
+	ctxBytes := txCtx.Bytes()
 	var buf [12]byte
 	binary.BigEndian.PutUint32(buf[0:4], uint32(rep))
 	binary.BigEndian.PutUint32(buf[4:8], uint32(party))
 	binary.BigEndian.PutUint32(buf[8:12], uint32(nodeID))
-	h.Write([]byte("pqtpke-mpc-com-v2"))
+	h.Write([]byte("pqtpke-mpc-com-v3"))
+	h.Write(committeeID[:])
+	h.Write(ctxBytes[:])
+	h.Write(ciphertextHash[:])
 	h.Write(buf[:])
 	h.Write(share)
 	var out [MPCCommitSize]byte
@@ -545,28 +558,33 @@ func unpackCommitteeKEMKeys(committee *CommitteePublicKey) ([]mlkem768.PublicKey
 	return pks, nil
 }
 
-func sealPartyPackage(pk *mlkem768.PublicKey, rep, party, nodeID int, share, kemSeed []byte) VerifiableNodePackage {
+func sealPartyPackage(pk *mlkem768.PublicKey, committeeID [32]byte, txCtx EnvelopeContext, ciphertextHash [32]byte, rep, party, nodeID int, share, kemSeed []byte) VerifiableNodePackage {
 	var pkg VerifiableNodePackage
 	var ss [mlkem768.SharedKeySize]byte
 	pk.EncapsulateTo(pkg.KEMCT[:], ss[:], kemSeed)
 
-	mask := computeVerifiableShareMask(ss[:])
+	mask := computeVerifiableShareMask(committeeID, txCtx, ciphertextHash, rep, party, nodeID, ss[:])
 	for b := 0; b < AESKeySize; b++ {
 		pkg.MaskedShare[b] = share[b] ^ mask[b]
 	}
-	pkg.Commit = computeMPCShareCommit(rep, party, nodeID, share)
+	pkg.Commit = computeMPCShareCommit(committeeID, txCtx, ciphertextHash, rep, party, nodeID, share)
 	return pkg
 }
 
-func unmaskVerifiableNodePackage(kemSK *mlkem768.PrivateKey, pkg *VerifiableNodePackage) [AESKeySize]byte {
+func unmaskVerifiableNodePackage(kemSK *mlkem768.PrivateKey, committeeID [32]byte, txCtx EnvelopeContext, ciphertextHash [32]byte, rep, party, nodeID int, pkg *VerifiableNodePackage) ([AESKeySize]byte, bool) {
 	var ss [mlkem768.SharedKeySize]byte
 	kemSK.DecapsulateTo(ss[:], pkg.KEMCT[:])
-	mask := computeVerifiableShareMask(ss[:])
+	mask := computeVerifiableShareMask(committeeID, txCtx, ciphertextHash, rep, party, nodeID, ss[:])
 	var share [AESKeySize]byte
 	for b := 0; b < AESKeySize; b++ {
 		share[b] = pkg.MaskedShare[b] ^ mask[b]
 	}
-	return share
+	expectedCom := computeMPCShareCommit(committeeID, txCtx, ciphertextHash, rep, party, nodeID, share[:])
+	if subtle.ConstantTimeCompare(expectedCom[:], pkg.Commit[:]) != 1 {
+		var zero [AESKeySize]byte
+		return zero, false
+	}
+	return share, true
 }
 
 // EncryptVerifiable encrypts plaintext with AES-256-GCM bound to txCtx and produces a 168-bit+
@@ -632,6 +650,7 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 		return nil, zeroNonce, nil, err
 	}
 	ciphertext := gcm.Seal(nil, nonce[:], plaintext, aad[:])
+	ctHash := ComputeCiphertextHash(nonce, ciphertext)
 
 	type repState struct {
 		tree      [2 * MPCParties][MPCSeedSize]byte
@@ -675,7 +694,7 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 			pkgs[p] = make([]VerifiableNodePackage, committee.Total)
 			for i, nodePub := range committee.Nodes {
 				sh := evalShamirPoly(effPoly, committee.Threshold, byte(nodePub.ID))
-				pkgs[p][i] = sealPartyPackage(&pks[i], j, p, nodePub.ID, sh, kemSeeds[p][i][:])
+				pkgs[p][i] = sealPartyPackage(&pks[i], committeeID, txCtx, ctHash, j, p, nodePub.ID, sh, kemSeeds[p][i][:])
 			}
 			writePartyPackagesHash(h, pkgs[p])
 		}
@@ -691,7 +710,6 @@ func EncryptVerifiable(committee *CommitteePublicKey, txCtx EnvelopeContext, pla
 		return nil
 	})
 
-	ctHash := ComputeCiphertextHash(nonce, ciphertext)
 	env := &VerifiableEnvelope{
 		CommitteeID:    committeeID,
 		CiphertextHash: ctHash,
@@ -793,7 +811,7 @@ func VerifyEnvelopeProof(committee *CommitteePublicKey, txCtx EnvelopeContext, e
 				for b := 0; b < AESKeySize; b++ {
 					openedXORs[j][i][b] ^= sh[b]
 				}
-				partyPkgs[i] = sealPartyPackage(&pks[i], j, p, nodePub.ID, sh, kemSeeds[i][:])
+				partyPkgs[i] = sealPartyPackage(&pks[i], env.CommitteeID, txCtx, env.CiphertextHash, j, p, nodePub.ID, sh, kemSeeds[i][:])
 			}
 			writePartyPackagesHash(h, partyPkgs)
 		}
@@ -820,10 +838,14 @@ func VerifyEnvelopeProof(committee *CommitteePublicKey, txCtx EnvelopeContext, e
 	}, nil
 }
 
-// PartialDecryptVerifiable decrypts a single committee node's unopened ML-KEM-768 packages across all repetitions.
-func PartialDecryptVerifiable(kemSK *mlkem768.PrivateKey, nodeID int, committee *CommitteePublicKey, env *VerifiableEnvelope) (*VerifiableDecryptionShare, error) {
+// PartialDecryptVerifiable decrypts a single committee node's unopened ML-KEM-768 packages across all repetitions,
+// binding share masks and pre-broadcast commitment checks to (committeeID, txCtx, ciphertextHash, rep, party, nodeID).
+func PartialDecryptVerifiable(kemSK *mlkem768.PrivateKey, nodeID int, committee *CommitteePublicKey, txCtx EnvelopeContext, env *VerifiableEnvelope) (*VerifiableDecryptionShare, error) {
 	if kemSK == nil || committee == nil || env == nil {
 		return nil, errors.New("nil private key, committee, or verifiable envelope")
+	}
+	if committee.KEMCommitteeID() != env.CommitteeID {
+		return nil, errors.New("committee ID mismatch")
 	}
 	nodeIdx := -1
 	for i, np := range committee.Nodes {
@@ -841,7 +863,10 @@ func PartialDecryptVerifiable(kemSK *mlkem768.PrivateKey, nodeID int, committee 
 		if nodeIdx >= len(rp.UnopenedPackages) {
 			return nil, fmt.Errorf("rep %d missing package for node %d", j, nodeID)
 		}
-		out.Shares[j] = unmaskVerifiableNodePackage(kemSK, &rp.UnopenedPackages[nodeIdx])
+		share, ok := unmaskVerifiableNodePackage(kemSK, env.CommitteeID, txCtx, env.CiphertextHash, j, int(rp.HiddenParty), nodeID, &rp.UnopenedPackages[nodeIdx])
+		if ok {
+			out.Shares[j] = share
+		}
 	}
 	return out, nil
 }
@@ -920,7 +945,7 @@ func AggregateDecryptWithCache(committee *CommitteePublicKey, txCtx EnvelopeCont
 		for k, ds := range dedupResp {
 			idx := nodeIdxByID[ds.NodeID]
 			pkg := &rp.UnopenedPackages[idx]
-			expectedCom := computeMPCShareCommit(j, int(rp.HiddenParty), ds.NodeID, ds.Shares[j][:])
+			expectedCom := computeMPCShareCommit(env.CommitteeID, txCtx, env.CiphertextHash, j, int(rp.HiddenParty), ds.NodeID, ds.Shares[j][:])
 			if subtle.ConstantTimeCompare(expectedCom[:], pkg.Commit[:]) == 1 {
 				pass[j][k] = true
 			} else {

@@ -122,7 +122,7 @@ func TestMPCitHVE_FullLifecycleAndAntiReplay(t *testing.T) {
 	}
 
 	// Forged share from node 2 + 5 honest shares.
-	forged, err := PartialDecryptVerifiable(sks[1], 2, rebuilt, decoded)
+	forged, err := PartialDecryptVerifiable(sks[1], 2, rebuilt, txCtx, decoded)
 	if err != nil {
 		t.Fatalf("PartialDecryptVerifiable: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestMPCitHVE_FullLifecycleAndAntiReplay(t *testing.T) {
 
 	shares := []VerifiableDecryptionShare{*forged}
 	for _, idx := range []int{0, 2, 4, 5, 6} {
-		ds, err := PartialDecryptVerifiable(sks[idx], idx+1, rebuilt, decoded)
+		ds, err := PartialDecryptVerifiable(sks[idx], idx+1, rebuilt, txCtx, decoded)
 		if err != nil {
 			t.Fatalf("PartialDecryptVerifiable node %d: %v", idx+1, err)
 		}
@@ -175,7 +175,7 @@ func TestMPCitHVE_SurvivesSingleRepGrinding(t *testing.T) {
 
 	var shares []VerifiableDecryptionShare
 	for _, idx := range []int{0, 2, 4, 5, 6} {
-		ds, err := PartialDecryptVerifiable(sks[idx], idx+1, committee, env)
+		ds, err := PartialDecryptVerifiable(sks[idx], idx+1, committee, txCtx, env)
 		if err != nil {
 			t.Fatalf("PartialDecryptVerifiable: %v", err)
 		}
@@ -231,7 +231,7 @@ func TestMPCitHVE_SingleAndFourCommittees(t *testing.T) {
 		}
 		shares := make([]VerifiableDecryptionShare, 0, threshold)
 		for i := 0; i < threshold; i++ {
-			ds, err := PartialDecryptVerifiable(sks[i], i+1, committee, decoded)
+			ds, err := PartialDecryptVerifiable(sks[i], i+1, committee, txCtx, decoded)
 			if err != nil {
 				t.Fatalf("n=%d PartialDecryptVerifiable: %v", n, err)
 			}
@@ -241,5 +241,54 @@ func TestMPCitHVE_SingleAndFourCommittees(t *testing.T) {
 		if err != nil || len(rejected) != 0 || string(recovered) != string(plaintext) {
 			t.Fatalf("n=%d AggregateDecryptWithCache failed: err=%v rejected=%v got=%q", n, err, rejected, recovered)
 		}
+	}
+}
+
+func TestMPCitHVE_RejectsCCAKEMCTReplay(t *testing.T) {
+	sks, committee := setupCommittee(t)
+	aliceCtx := sampleContext()
+	alicePlaintext := []byte("Alice secret swap")
+
+	aliceEnv, _, _, err := EncryptVerifiable(committee, aliceCtx, alicePlaintext)
+	if err != nil {
+		t.Fatalf("EncryptVerifiable(alice): %v", err)
+	}
+	aliceShare, err := PartialDecryptVerifiable(sks[0], 1, committee, aliceCtx, aliceEnv)
+	if err != nil {
+		t.Fatalf("PartialDecryptVerifiable(alice): %v", err)
+	}
+
+	// Eve creates her own envelope under a different sender context and grafts
+	// Alice's rep-0 UnopenedPackages into Eve's rep-0 (simulating a CCA oracle attack).
+	eveCtx := aliceCtx
+	eveCtx.Sender[0] ^= 0x01
+	eveEnv, _, _, err := EncryptVerifiable(committee, eveCtx, []byte("Eve decoy tx"))
+	if err != nil {
+		t.Fatalf("EncryptVerifiable(eve): %v", err)
+	}
+	grafted := *eveEnv
+	grafted.RepProofs = eveEnv.RepProofs
+	grafted.RepProofs[0].HiddenParty = aliceEnv.RepProofs[0].HiddenParty
+	grafted.RepProofs[0].UnopenedPackages = append([]VerifiableNodePackage(nil), aliceEnv.RepProofs[0].UnopenedPackages...)
+
+	// Even if Eve somehow passed verification on rep 0, PartialDecryptVerifiable must
+	// derive an independent context-bound mask and suppress the mismatched share via
+	// the local Commit pre-check (zeroing rep 0 without aborting honest reps 1..27).
+	eveShare, err := PartialDecryptVerifiable(sks[0], 1, committee, eveCtx, &grafted)
+	if err != nil {
+		t.Fatalf("PartialDecryptVerifiable(grafted): %v", err)
+	}
+	var zero [AESKeySize]byte
+	if eveShare.Shares[0] != zero {
+		t.Fatalf("expected zeroed share on CCA grafted rep 0, got %x", eveShare.Shares[0])
+	}
+	if eveShare.Shares[0] == aliceShare.Shares[0] {
+		t.Fatal("CCA oracle leak: Eve received Alice's hidden share")
+	}
+	// Honest rep 1 must still decrypt normally and match its commitment.
+	rep1 := &grafted.RepProofs[1]
+	wantCom := computeMPCShareCommit(grafted.CommitteeID, eveCtx, grafted.CiphertextHash, 1, int(rep1.HiddenParty), 1, eveShare.Shares[1][:])
+	if wantCom != rep1.UnopenedPackages[0].Commit {
+		t.Fatal("expected honest rep 1 to remain intact")
 	}
 }
