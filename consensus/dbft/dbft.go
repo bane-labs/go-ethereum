@@ -540,14 +540,14 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 	if err != nil {
 		var count int
 		for _, cm := range c.dbft.Context.CommitPayloads {
-			if cm != nil {
+			if cm != nil && cm.ViewNumber() == c.dbft.Context.ViewNumber {
 				count++
 			}
 		}
 		if !errors.Is(err, antimev.ErrSigAggregation) || count == c.dbft.N() {
-			log.Crit("bug: unexpected error during signature aggregation", "error", err)
+			log.Error("failed to aggregate block witness", "height", dbftBlock.header.Number, "view", c.dbft.Context.ViewNumber, "commits", count, "error", err)
 		}
-		// Not enough valid shares, waiting for more Commits to be collected.
+		// Not enough valid shares or transient witness error; return error so dBFT does not mark block processed.
 		return fmt.Errorf("failed to construct block witness: %w", err)
 	}
 	header := types.CopyHeader(dbftBlock.header)
