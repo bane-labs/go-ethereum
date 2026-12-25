@@ -146,6 +146,9 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 			return err
 		}
 	}
+	if head != nil && opts.Config != nil && opts.Config.IsNeoXPQAMEV(head.Number) && antimev.IsEnvelopeV1(tx) {
+		return errors.New("legacy V1 envelope transactions are disabled after NeoXPQAMEV")
+	}
 	return nil
 }
 

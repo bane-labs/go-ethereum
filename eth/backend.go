@@ -698,6 +698,12 @@ func (s *Ethereum) StartMining() error {
 					"account", eb.String(), "pqPubKeyHash", pqKeyHash.Hex())
 				bft.Authorize(eb, wallet.SignData, nil)
 				bft.AuthorizePQ(s.pqKeystore)
+			} else if s.blockchain.Config().NeoXPQAMEVBlock != nil && s.pqKeystore != nil && s.pqKeystore.IsLoaded() && (s.antimevKeystore == nil || s.antimevKeystore.Address() == (common.Address{})) {
+				pqKeyHash, _ := s.pqKeystore.PQKemPubKeyHash()
+				log.Warn("Initializing BFT consensus with standalone PQ keystore only (pre-NeoXPQAMEV resync)",
+					"account", eb.String(), "pqPubKeyHash", pqKeyHash.Hex())
+				bft.Authorize(eb, wallet.SignData, nil)
+				bft.AuthorizePQ(s.pqKeystore)
 			} else {
 				dkgIdentity := s.antimevKeystore.Address()
 				if eb != dkgIdentity {
@@ -706,6 +712,9 @@ func (s *Ethereum) StartMining() error {
 				}
 				if s.pqKeystore != nil && s.pqKeystore.IsLoaded() {
 					bft.AuthorizePQ(s.pqKeystore)
+				} else if s.blockchain.Config().NeoXPQAMEVBlock != nil {
+					log.Warn("NeoXPQAMEV fork is scheduled but standalone PQ keystore is not unlocked; validator will not auto-register its ML-KEM-768 key",
+						"neoXPQAMEVBlock", s.blockchain.Config().NeoXPQAMEVBlock)
 				}
 				log.Info("Initializing BFT consensus",
 					"account", eb.String())

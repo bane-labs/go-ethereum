@@ -776,7 +776,7 @@ func (c *ChainConfig) IsNeoXEthSig(num *big.Int) bool {
 
 // IsNeoXPQAMEV returns whether num is either equal to the NeoXPQAMEV fork block or greater.
 func (c *ChainConfig) IsNeoXPQAMEV(num *big.Int) bool {
-	return c.IsNeoXAMEV(num) && isBlockForked(c.NeoXPQAMEVBlock, num)
+	return c.IsNeoXDKG(num) && c.IsNeoXAMEV(num) && isBlockForked(c.NeoXPQAMEVBlock, num)
 }
 
 // IsCancun returns whether time is either equal to the Cancun fork time or greater.

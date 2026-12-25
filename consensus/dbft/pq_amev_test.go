@@ -281,6 +281,7 @@ func TestVerifyPreCommitAndRecoveryGuards(t *testing.T) {
 
 	// verifyPreCommitCb enforces decoding validity and V1/V2 mode matching height.
 	cfg := *params.TestChainConfig
+	cfg.NeoXDKGBlock = big.NewInt(0)
 	cfg.NeoXAMEVBlock = big.NewInt(10)
 	cfg.NeoXPQAMEVBlock = big.NewInt(100)
 	d := &DBFT{chain: &pqTestChainReader{cfg: &cfg}}

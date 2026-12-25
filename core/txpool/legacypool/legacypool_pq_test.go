@@ -32,6 +32,7 @@ func TestLegacyPoolEvictsStaleAndExpiredPQEnvelopes(t *testing.T) {
 	statedb.SetState(systemcontracts.KeyManagementProxyHash, common.Hash{}, common.BigToHash(big.NewInt(3)))
 
 	cfg := *params.TestChainConfig
+	cfg.NeoXDKGBlock = big.NewInt(0)
 	cfg.NeoXAMEVBlock = big.NewInt(0)
 	cfg.NeoXPQAMEVBlock = big.NewInt(0)
 	blockchain := newTestBlockChain(&cfg, 10_000_000, statedb, nil)
