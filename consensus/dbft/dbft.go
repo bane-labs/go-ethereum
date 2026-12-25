@@ -716,7 +716,13 @@ func (c *DBFT) requestTxCb(misses iter.Seq[common.Hash]) {
 	// Retrieve versionedHashes of missing blobs and hashes of missing PQ sidecars
 	// based on PrepareRequest data.
 	ctx := c.dbft.Context
-	req := ctx.PreparationPayloads[ctx.PrimaryIndex].GetPrepareRequest().(*prepareRequest)
+	pReq := ctx.PreparationPayloads[ctx.PrimaryIndex]
+	if pReq == nil {
+		return
+	}
+	req := pReq.GetPrepareRequest().(*prepareRequest)
+	seenBlobs := make(map[common.Hash]struct{}, len(req.missingBlobs))
+	seenPQ := make(map[common.Hash]struct{}, len(req.missingPQSidecars))
 	missingBlobs := make([]common.Hash, 0, len(req.missingBlobs))
 	missingPQ := make([]common.Hash, 0, len(req.missingPQSidecars))
 	for h := range misses {
@@ -726,18 +732,77 @@ func (c *DBFT) requestTxCb(misses iter.Seq[common.Hash]) {
 		}
 		tx := req.Txs[idx]
 		if tx.Type() == types.BlobTxType {
-			missingBlobs = append(missingBlobs, tx.BlobHashes()...)
+			for _, bh := range tx.BlobHashes() {
+				if _, stillMissing := req.missingBlobs[bh]; !stillMissing {
+					continue
+				}
+				if _, dup := seenBlobs[bh]; dup {
+					continue
+				}
+				seenBlobs[bh] = struct{}{}
+				missingBlobs = append(missingBlobs, bh)
+			}
 		} else if hdr, err := antimev.DecodeEnvelopeV2(tx); err == nil {
+			if _, stillMissing := req.missingPQSidecars[hdr.SidecarHash]; !stillMissing {
+				continue
+			}
+			if _, dup := seenPQ[hdr.SidecarHash]; dup {
+				continue
+			}
+			seenPQ[hdr.SidecarHash] = struct{}{}
 			missingPQ = append(missingPQ, hdr.SidecarHash)
 		}
 	}
+
+	// Publish filter lists BEFORE re-checking pendingCache to close the TOCTOU
+	// lost-wakeup window for blobs/sidecars that arrived between
+	// processMissingTransactions and requestTxCb.
 	c.blobCbList.Store(missingBlobs)
-	if len(missingBlobs) > 0 && c.requestBlobs != nil {
-		c.requestBlobs(missingBlobs)
-	}
 	c.pqSidecarCbList.Store(missingPQ)
-	if len(missingPQ) > 0 && c.requestPQSidecars != nil {
-		c.requestPQSidecars(missingPQ)
+
+	var (
+		arrivedBlobs      []common.Hash
+		stillMissingBlobs []common.Hash
+		arrivedPQ         []common.Hash
+		stillMissingPQ    []common.Hash
+	)
+	if c.pendingCache != nil {
+		for _, bh := range missingBlobs {
+			if c.pendingCache.HasBlobs([]common.Hash{bh}) {
+				arrivedBlobs = append(arrivedBlobs, bh)
+			} else {
+				stillMissingBlobs = append(stillMissingBlobs, bh)
+			}
+		}
+		for _, sh := range missingPQ {
+			if c.pendingCache.HasPQSidecars([]common.Hash{sh}) {
+				arrivedPQ = append(arrivedPQ, sh)
+			} else {
+				stillMissingPQ = append(stillMissingPQ, sh)
+			}
+		}
+	} else {
+		stillMissingBlobs = missingBlobs
+		stillMissingPQ = missingPQ
+	}
+
+	if len(arrivedBlobs) > 0 {
+		select {
+		case c.blobEvents <- arrivedBlobs:
+		default:
+		}
+	}
+	if len(stillMissingBlobs) > 0 && c.requestBlobs != nil {
+		c.requestBlobs(stillMissingBlobs)
+	}
+	if len(arrivedPQ) > 0 {
+		select {
+		case c.pqSidecarEvents <- arrivedPQ:
+		default:
+		}
+	}
+	if len(stillMissingPQ) > 0 && c.requestPQSidecars != nil {
+		c.requestPQSidecars(stillMissingPQ)
 	}
 }
 
@@ -1104,11 +1169,17 @@ func (c *DBFT) processMissingTransactions(req *prepareRequest) {
 		// it to dBFT iff blob is available and verified. Treat missing/empty
 		// blob transactions as missing until the node is able to fetch and
 		// verify the blob.
-		if !c.pendingCache.HasBlobs(tx.BlobHashes()) {
+		if c.pendingCache != nil {
+			missing := false
 			for _, h := range tx.BlobHashes() {
-				missingBlobs[h] = struct{}{}
+				if !c.pendingCache.HasBlobs([]common.Hash{h}) {
+					missingBlobs[h] = struct{}{}
+					missing = true
+				}
 			}
-			missingTxs[tx.Hash()] = i
+			if missing {
+				missingTxs[tx.Hash()] = i
+			}
 		}
 	}
 	req.missingBlobs = missingBlobs
