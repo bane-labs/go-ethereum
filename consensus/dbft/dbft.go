@@ -2477,10 +2477,22 @@ func (c *DBFT) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 	// for now.
 	header.Nonce = types.BlockNonce{}
 
-	// Use in-turn difficulty as a base for miner's transactions processing to skip dBFT transactions reprocessing in best
-	// case. In worse case this field will be overridden during further dBFT consensus in case of CV and state will be
-	// recalculated by dBFT based on new value.
+	// Use this validator's actual difficulty for the target height (diffInTurn if
+	// in-turn, diffNoTurn otherwise) so miner executes transactions under the exact
+	// Difficulty that dBFT will place in the header if this node becomes Primary.
 	header.Difficulty = new(big.Int).Set(diffInTurn)
+	if header.Number != nil && header.Number.Sign() > 0 && c.backend != nil {
+		c.lock.RLock()
+		signer := c.signer
+		c.lock.RUnlock()
+		if signer != (common.Address{}) {
+			if parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1); parent != nil {
+				if diff := c.calcDifficulty(signer, parent); diff != nil {
+					header.Difficulty = diff
+				}
+			}
+		}
+	}
 
 	// Set proper Extra version based on the proposal height. The rest components of
 	// Header's Extra (validators addresses / global TPKE pub and validators
