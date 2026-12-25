@@ -1288,6 +1288,23 @@ func AggregateDecryptWithCache(committee *CommitteePublicKey, txCtx EnvelopeCont
 	if committee == nil || env == nil || cache == nil {
 		return nil, nil, errors.New("nil committee, envelope, or cache")
 	}
+	if committee.Threshold < 1 || committee.Total < committee.Threshold || len(committee.Nodes) != committee.Total {
+		return nil, nil, fmt.Errorf("invalid committee dimensions (threshold=%d, total=%d, nodes=%d)", committee.Threshold, committee.Total, len(committee.Nodes))
+	}
+	if env.CommitteeID != committee.KEMCommitteeID() {
+		return nil, nil, errors.New("pqtpke: committee ID mismatch")
+	}
+	if cache.EnvelopeHash == ([32]byte{}) {
+		return nil, nil, errors.New("pqtpke: empty cache envelope hash")
+	}
+	for j := 0; j < MPCRepetitions; j++ {
+		if len(env.RepProofs[j].UnopenedPackages) != committee.Total {
+			return nil, nil, fmt.Errorf("pqtpke: rep %d unopened package count %d != committee total %d", j, len(env.RepProofs[j].UnopenedPackages), committee.Total)
+		}
+		if len(cache.OpenedXORs[j]) != committee.Total {
+			return nil, nil, fmt.Errorf("pqtpke: rep %d cached OpenedXORs count %d != committee total %d", j, len(cache.OpenedXORs[j]), committee.Total)
+		}
+	}
 	if len(ciphertext) > MaxVerifiableCiphertextBytes {
 		return nil, nil, fmt.Errorf("ciphertext too large: got %d, max %d", len(ciphertext), MaxVerifiableCiphertextBytes)
 	}
