@@ -421,7 +421,7 @@ func (miner *Miner) commitTransaction(ctx context.Context, env *environment, tx 
 	}
 	// Check whether the tx is an Envelope. If it is an Envelope and
 	// policy doesn't allow any more Envelopes in this block, ignore.
-	isEnvelope := antimev.IsEnvelope(tx)
+	isEnvelope := antimev.IsEnvelopeV1(tx) || (miner.chainConfig.IsNeoXPQAMEV(env.header.Number) && antimev.IsEnvelopeV2(tx))
 	if miner.chainConfig.IsNeoXAMEV(env.header.Number) && isEnvelope {
 		envelopNumberLimit := env.state.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetMaxEnvelopesPerBlockStateHash()).Big()
 		if new(big.Int).SetUint64(uint64(env.ecount)).Cmp(envelopNumberLimit) >= 0 {
