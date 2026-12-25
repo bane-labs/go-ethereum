@@ -410,14 +410,34 @@ func startNode(ctx *cli.Context, stack *node.Node, backend ethapi.Backend, isCon
 				// the legacy BLS antimev-keystore may already be deleted.
 				unlockPQAntiMEVKeyStore(ctx, stack)
 			} else {
-				unlockAntiMEVKeyStore(ctx, stack)
-				// Pre-fork readiness: if a standalone PQ keystore is configured
-				// or already exists at the default path, unlock it as well so
-				// the validator can auto-register its ML-KEM-768 key ahead of fork.
+				pqConfigured := ctx.IsSet(utils.PQAntiMEVKeyStoreFlag.Name) || stack.Config().PQAntiMEVKeyStorePath != ""
+				var pqExists bool
 				if pqKS := stack.PQAntiMEVKeyStore(); pqKS != nil {
-					pqPath := pqKS.RawPath()
-					_, statErr := os.Stat(pqPath)
-					if ctx.IsSet(utils.PQAntiMEVKeyStoreFlag.Name) || (pqPath != "" && statErr == nil) {
+					if pqPath := pqKS.RawPath(); pqPath != "" {
+						_, statErr := os.Stat(pqPath)
+						pqExists = statErr == nil
+						if pqConfigured && statErr != nil {
+							utils.Fatalf("Configured PQ Anti-MEV keystore path is not accessible (%s): %v", pqPath, statErr)
+						}
+					}
+				}
+
+				legacyConfigured := ctx.IsSet(utils.AntiMEVKeyStoreFlag.Name) || stack.Config().AntiMEVKeyStorePath != ""
+				legacyMissing := false
+				if lp, err := stack.Config().GetAntiMEVKeyStorePath(); err == nil && lp != "" {
+					if _, err := os.Stat(lp); os.IsNotExist(err) {
+						legacyMissing = true
+					}
+				}
+				if backend.ChainConfig().NeoXPQAMEVBlock != nil && pqExists && legacyMissing && !legacyConfigured {
+					log.Warn("Legacy BLS Anti-MEV keystore not found; starting with standalone PQ keystore only for NeoXPQAMEV resync")
+					unlockPQAntiMEVKeyStore(ctx, stack)
+				} else {
+					unlockAntiMEVKeyStore(ctx, stack)
+					// Pre-fork readiness: if a standalone PQ keystore is configured
+					// or already exists at the default path, unlock it as well so
+					// the validator can auto-register its ML-KEM-768 key ahead of fork.
+					if pqConfigured || pqExists {
 						unlockPQAntiMEVKeyStore(ctx, stack)
 					}
 				}
