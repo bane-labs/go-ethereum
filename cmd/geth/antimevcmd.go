@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/rand"
+	"os"
 	"strconv"
 	"time"
 
@@ -236,6 +237,17 @@ func antimevStatus(ctx *cli.Context) error {
 	return nil
 }
 
+func ensureKeystoreNotExists(label, path string) {
+	if path == "" {
+		return
+	}
+	if _, err := os.Stat(path); err == nil {
+		utils.Fatalf("%s already exists at %s; back up or remove it before re-initializing", label, path)
+	} else if !os.IsNotExist(err) {
+		utils.Fatalf("Failed to inspect %s path %s: %v", label, path, err)
+	}
+}
+
 // antimevStatus creates a new antimev keystore
 func antimevInit(ctx *cli.Context) error {
 	// Get an address as DKG identity
@@ -253,12 +265,15 @@ func antimevInit(ctx *cli.Context) error {
 		size = int(n)
 	}
 	threshold := size - (size-1)/3
+	// Init a new antimev keystore
+	ks := makeAntimevKeystore(ctx)
+	if path, err := ks.Path(); err == nil {
+		ensureKeystoreNotExists("Antimev keystore", path)
+	}
 	// Generate a secp256k1 keypair for message encryption and decryption
 	source := rand.NewSource(time.Now().UnixNano())
 	random := rand.New(source)
 	key, _ := ecies.GenerateKey(random, crypto.S256(), nil)
-	// Init a new antimev keystore
-	ks := makeAntimevKeystore(ctx)
 	password := utils.GetPassPhraseWithList("Your new keystore is locked with a password. Please give a password. Do not forget this password.", true, 0, utils.MakeAntiMEVPasswordList(ctx))
 	err := ks.Init(common.HexToAddress(addr), key, size, threshold, password)
 	if err != nil {
@@ -344,6 +359,7 @@ func unlockPQKeyStore(ks *antimev.PQKeyStore, passwords []string) error {
 
 func antimevPQInit(ctx *cli.Context) error {
 	ks := makePQAntimevKeystore(ctx)
+	ensureKeystoreNotExists("PQ antimev keystore", ks.RawPath())
 	password := utils.GetPassPhraseWithList("Your new PQ keystore is locked with a password. Please give a password. Do not forget this password.", true, 0, utils.MakePQAntiMEVPasswordList(ctx))
 	if err := ks.Init(password); err != nil {
 		utils.Fatalf("Failed to init PQ antimev keystore: %v", err)

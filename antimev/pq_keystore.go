@@ -123,7 +123,6 @@ func (ks *PQKeyStore) PQDecryptShare(nodeID int, committee *pqtpke.CommitteePubl
 
 // Load decrypts and loads the PQKeyStore from disk using password.
 func (ks *PQKeyStore) Load(password string) error {
-	ks.password = password
 	encoded, err := readFileAtPath(filepath.Dir(ks.path), filepath.Base(ks.path))
 	if err != nil {
 		return err
@@ -133,7 +132,7 @@ func (ks *PQKeyStore) Load(password string) error {
 		return err
 	}
 	decryptor := keystorev4.New()
-	enc, err := decryptor.Decrypt(keystoreFile.Crypto, ks.password)
+	enc, err := decryptor.Decrypt(keystoreFile.Crypto, password)
 	if err != nil {
 		return ErrKeystoreDecryption
 	}
@@ -150,11 +149,12 @@ func (ks *PQKeyStore) Load(password string) error {
 	}
 	var seed [pqtpke.MasterSeedSize]byte
 	copy(seed[:], seedBytes)
+	ks.password = password
 	ks.setMasterSeed(seed)
 	return nil
 }
 
-// Persist encrypts and writes the PQKeyStore to disk in EIP-2334 format.
+// Persist encrypts and atomically writes the PQKeyStore to disk in EIP-2334 format.
 func (ks *PQKeyStore) Persist() error {
 	if ks.kemSK == nil {
 		return ErrNoPrvKey
