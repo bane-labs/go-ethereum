@@ -196,6 +196,7 @@ func (m *recoveryMessage) GetPreCommits(p dbft.ConsensusPayload[common.Hash, *ty
 
 	for i, c := range m.PreCommitPayloads {
 		cc := fromPayload(preCommitType, p.(*Payload), &preCommit{dataExt: c.Data})
+		cc.message.ViewNumber = c.ViewNumber
 		cc.SetValidatorIndex(uint16(c.ValidatorIndex))
 		cc.Sender = validators[c.ValidatorIndex].(*PublicKey).Account
 		cc.Witness = c.InvocationScript
@@ -212,6 +213,7 @@ func (m *recoveryMessage) GetCommits(p dbft.ConsensusPayload[common.Hash, *types
 
 	for i, c := range m.CommitPayloads {
 		cc := fromPayload(commitType, p.(*Payload), &commit{version: m.version, signature: c.Signature})
+		cc.message.ViewNumber = c.ViewNumber
 		cc.SetValidatorIndex(uint16(c.ValidatorIndex))
 		cc.Sender = validators[c.ValidatorIndex].(*PublicKey).Account
 		cc.Witness = c.InvocationScript
