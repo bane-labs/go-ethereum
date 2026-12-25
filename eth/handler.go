@@ -214,18 +214,18 @@ type handler struct {
 	chain    *core.BlockChain
 	maxPeers int
 
-	downloader     *downloader.Downloader
-	beacon         Beacon
+	downloader      *downloader.Downloader
+	beacon          Beacon
 	verifyPQSidecar func(*beaconproto.PendingPQSidecar) (*antimev.PQSidecarEntry, error)
-	fs             FileSystem
-	blobSync       bool
-	txFetcher      *fetcher.TxFetcher
-	blobFetcher    *fetcher.BlobFetcher
-	txTracker      *txtracker.Tracker
-	sidecarFetcher *beaconfetch.SidecarFetcher
-	peerStats      *peerstats.Stats
-	peers          *peerSet
-	txBroadcastKey [16]byte
+	fs              FileSystem
+	blobSync        bool
+	txFetcher       *fetcher.TxFetcher
+	blobFetcher     *fetcher.BlobFetcher
+	txTracker       *txtracker.Tracker
+	sidecarFetcher  *beaconfetch.SidecarFetcher
+	peerStats       *peerstats.Stats
+	peers           *peerSet
+	txBroadcastKey  [16]byte
 
 	txsCh        chan core.NewTxsEvent
 	txsSub       event.Subscription
@@ -828,44 +828,64 @@ func (h *handler) fetchCommitWitness(id string, hash common.Hash) ([]byte, error
 	return fetchCommitWitnessFromPeer(peer, hash, 5*time.Second, nil)
 }
 
-// FetchCommitWitnessFromPeers queries connected BEACON4 peers in parallel for
-// the ExtraV3 off-header commit witness of hash, returning the first witness
-// accepted by verify (if non-nil).
+// FetchCommitWitnessFromPeers queries connected BEACON4 peers in parallel
+// batches for the ExtraV3 off-header commit witness of hash, returning the
+// first witness accepted by verify (if non-nil).
 func (h *handler) FetchCommitWitnessFromPeers(hash common.Hash, verify func([]byte) bool) []byte {
-	var targets []*beaconPeer
+	var allTargets []*beaconPeer
 	for _, p := range h.peers.allBeacons() {
 		if p.Version() >= beaconproto.BEACON4 {
-			targets = append(targets, p)
-			if len(targets) == 4 {
-				break
-			}
+			allTargets = append(allTargets, p)
 		}
 	}
-	if len(targets) == 0 {
+	if len(allTargets) == 0 {
 		return nil
 	}
 
-	cancel := make(chan struct{})
-	defer close(cancel)
-	resultCh := make(chan []byte, len(targets))
-	for _, p := range targets {
-		go func(peer *beaconPeer) {
-			w, _ := fetchCommitWitnessFromPeer(peer, hash, 1500*time.Millisecond, cancel)
-			resultCh <- w
-		}(p)
-	}
-
-	overall := time.NewTimer(2 * time.Second)
-	defer overall.Stop()
-	for range targets {
-		select {
-		case <-overall.C:
+	const batchSize = 4
+	deadline := time.Now().Add(4 * time.Second)
+	for start := 0; start < len(allTargets); start += batchSize {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return nil
-		case w := <-resultCh:
-			if len(w) > 0 && (verify == nil || verify(w)) {
-				return w
+		}
+		end := start + batchSize
+		if end > len(allTargets) {
+			end = len(allTargets)
+		}
+		targets := allTargets[start:end]
+
+		cancel := make(chan struct{})
+		resultCh := make(chan []byte, len(targets))
+		perPeerTimeout := 1500 * time.Millisecond
+		if remaining < perPeerTimeout {
+			perPeerTimeout = remaining
+		}
+		for _, p := range targets {
+			go func(peer *beaconPeer) {
+				w, _ := fetchCommitWitnessFromPeer(peer, hash, perPeerTimeout, cancel)
+				resultCh <- w
+			}(p)
+		}
+
+		batchTimer := time.NewTimer(perPeerTimeout + 250*time.Millisecond)
+		for range targets {
+			select {
+			case <-batchTimer.C:
+				close(cancel)
+				batchTimer.Stop()
+				goto nextBatch
+			case w := <-resultCh:
+				if len(w) > 0 && (verify == nil || verify(w)) {
+					close(cancel)
+					batchTimer.Stop()
+					return w
+				}
 			}
 		}
+		close(cancel)
+		batchTimer.Stop()
+	nextBatch:
 	}
 	return nil
 }

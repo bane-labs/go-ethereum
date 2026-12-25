@@ -65,8 +65,13 @@ type commitWitnessEngine interface {
 	SaveCommitWitness(hash common.Hash, witness []byte)
 }
 
+type commitWitnessFetcher interface {
+	FetchCommitWitness(header *types.Header) []byte
+}
+
 // verifyAndSaveCommitWitness verifies an ExtraV3 block's off-header CommitWitness
-// (requiring it to be present and valid) and persists it for future LastCommit use.
+// (fetching it from local storage or BEACON4 peers when missing, e.g. blocks
+// pulled via NewBlockHashes) and persists it for future LastCommit use.
 func (b *Beacon) verifyAndSaveCommitWitness(block *types.Block) error {
 	header := block.Header()
 	if !dbftutil.IsExtraV3(header.Extra) {
@@ -76,10 +81,16 @@ func (b *Beacon) verifyAndSaveCommitWitness(block *types.Block) error {
 	if !ok {
 		return nil
 	}
-	if err := eng.VerifyCommitWitness(b.chain, header, block.CommitWitness()); err != nil {
+	witness := block.CommitWitness()
+	if len(witness) == 0 {
+		if fetcher, ok := b.chain.Engine().(commitWitnessFetcher); ok {
+			witness = fetcher.FetchCommitWitness(header)
+		}
+	}
+	if err := eng.VerifyCommitWitness(b.chain, header, witness); err != nil {
 		return err
 	}
-	eng.SaveCommitWitness(block.Hash(), block.CommitWitness())
+	eng.SaveCommitWitness(block.Hash(), witness)
 	return nil
 }
 
