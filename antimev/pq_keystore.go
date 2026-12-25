@@ -3,6 +3,7 @@ package antimev
 import (
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"path/filepath"
 
 	"github.com/cloudflare/circl/kem/mlkem/mlkem768"
@@ -123,7 +124,6 @@ func (ks *PQKeyStore) PQDecryptShare(nodeID int, committee *pqtpke.CommitteePubl
 
 // Load decrypts and loads the PQKeyStore from disk using password.
 func (ks *PQKeyStore) Load(password string) error {
-	ks.password = password
 	encoded, err := readFileAtPath(filepath.Dir(ks.path), filepath.Base(ks.path))
 	if err != nil {
 		return err
@@ -133,7 +133,7 @@ func (ks *PQKeyStore) Load(password string) error {
 		return err
 	}
 	decryptor := keystorev4.New()
-	enc, err := decryptor.Decrypt(keystoreFile.Crypto, ks.password)
+	enc, err := decryptor.Decrypt(keystoreFile.Crypto, password)
 	if err != nil {
 		return ErrKeystoreDecryption
 	}
@@ -150,11 +150,12 @@ func (ks *PQKeyStore) Load(password string) error {
 	}
 	var seed [pqtpke.MasterSeedSize]byte
 	copy(seed[:], seedBytes)
+	ks.password = password
 	ks.setMasterSeed(seed)
 	return nil
 }
 
-// Persist encrypts and writes the PQKeyStore to disk in EIP-2334 format.
+// Persist encrypts and atomically writes the PQKeyStore to disk in EIP-2334 format.
 func (ks *PQKeyStore) Persist() error {
 	if ks.kemSK == nil {
 		return ErrNoPrvKey
@@ -185,5 +186,39 @@ func (ks *PQKeyStore) Persist() error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtPath(filepath.Dir(ks.path), filepath.Base(ks.path), encodedData)
+	dir := filepath.Dir(ks.path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".pq-keystore-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(encodedData); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, ks.path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

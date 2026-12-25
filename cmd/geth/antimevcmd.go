@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/rand"
+	"os"
 	"strconv"
 	"time"
 
@@ -344,6 +345,13 @@ func unlockPQKeyStore(ks *antimev.PQKeyStore, passwords []string) error {
 
 func antimevPQInit(ctx *cli.Context) error {
 	ks := makePQAntimevKeystore(ctx)
+	if rawPath := ks.RawPath(); rawPath != "" {
+		if _, err := os.Stat(rawPath); err == nil {
+			utils.Fatalf("PQ antimev keystore already exists at %s; back up or remove it before re-initializing", rawPath)
+		} else if !os.IsNotExist(err) {
+			utils.Fatalf("Failed to inspect PQ antimev keystore path %s: %v", rawPath, err)
+		}
+	}
 	password := utils.GetPassPhraseWithList("Your new PQ keystore is locked with a password. Please give a password. Do not forget this password.", true, 0, utils.MakePQAntiMEVPasswordList(ctx))
 	if err := ks.Init(password); err != nil {
 		utils.Fatalf("Failed to init PQ antimev keystore: %v", err)
