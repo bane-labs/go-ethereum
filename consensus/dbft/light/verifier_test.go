@@ -1,6 +1,7 @@
 package light
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"math/big"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/sha3"
 )
 
 func TestVerifyV0(t *testing.T) {
@@ -462,4 +464,106 @@ func TestVerifyV3(t *testing.T) {
 	// Unsorted valid ECDSA signatures in LastCommit must be accepted (parity with VerifyMultiBFT).
 	h62Unsorted := makeV3(h61, 62, signHeader(h61, []int{6, 2, 5, 3, 4}))
 	require.True(t, VerifyHeaders([]*types.Header{h60, h61, h62Unsorted}))
+}
+
+func TestVerifyVersionMonotonicity(t *testing.T) {
+	priv, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	addr := crypto.PubkeyToAddress(priv.PublicKey)
+	nc := dbftutil.GetNextConsensusHash([]common.Address{addr})
+
+	sealECDSA := func(h *types.Header) []byte {
+		buf := new(bytes.Buffer)
+		dbft.EncodeSigHeader(buf, h)
+		hasher := sha3.NewLegacyKeccak256()
+		hasher.Write(buf.Bytes())
+		sig, err := crypto.Sign(hasher.Sum(nil), priv)
+		require.NoError(t, err)
+		return sig
+	}
+
+	makeSignedV0 := func(parent *types.Header, num int64) *types.Header {
+		h := &types.Header{
+			ParentHash: parent.Hash(),
+			UncleHash:  types.EmptyUncleHash,
+			Difficulty: big.NewInt(2),
+			Number:     big.NewInt(num),
+			GasLimit:   30_000_000,
+			Time:       parent.Time + 2,
+			Extra:      []byte{byte(dbftutil.ExtraV0)},
+			MixDigest:  nc,
+		}
+		sig := sealECDSA(h)
+		h.Extra = append(h.Extra, addr.Bytes()...)
+		h.Extra = append(h.Extra, sig...)
+		return h
+	}
+
+	makeSignedV1OrV2 := func(ver dbftutil.ExtraVersion, parent *types.Header, num int64) *types.Header {
+		prefix := make([]byte, dbftutil.HashableExtraV1Len)
+		prefix[0] = byte(ver)
+		prefix[1] = byte(dbftutil.ExtraV1ECDSAScheme)
+		copy(prefix[2:dbftutil.HashableExtraV1Len], nc.Bytes())
+		h := &types.Header{
+			ParentHash: parent.Hash(),
+			UncleHash:  types.EmptyUncleHash,
+			Difficulty: big.NewInt(2),
+			Number:     big.NewInt(num),
+			GasLimit:   30_000_000,
+			Time:       parent.Time + 2,
+			Extra:      prefix,
+			MixDigest:  nc,
+		}
+		sig := sealECDSA(h)
+		h.Extra = append(h.Extra, addr.Bytes()...)
+		h.Extra = append(h.Extra, sig...)
+		return h
+	}
+
+	makeV3 := func(parent *types.Header, num int64, withLastCommit bool) *types.Header {
+		extra := make([]byte, dbftutil.HashableExtraV3Len)
+		extra[0] = byte(dbftutil.ExtraV3)
+		extra[1] = byte(dbftutil.ExtraV3ECDSAScheme)
+		copy(extra[2:dbftutil.HashableExtraV3Len], nc.Bytes())
+		if withLastCommit {
+			sig, err := crypto.Sign(dbft.HonestSealHashV0(parent).Bytes(), priv)
+			require.NoError(t, err)
+			extra = append(extra, addr.Bytes()...)
+			extra = append(extra, sig...)
+		}
+		return &types.Header{
+			ParentHash: parent.Hash(),
+			UncleHash:  types.EmptyUncleHash,
+			Difficulty: big.NewInt(2),
+			Number:     big.NewInt(num),
+			GasLimit:   30_000_000,
+			Time:       parent.Time + 2,
+			Extra:      extra,
+			MixDigest:  nc,
+		}
+	}
+
+	// Valid monotonic upgrades: V0 -> V1 -> V2 -> V3 -> V3.
+	h0 := &types.Header{
+		Number:    big.NewInt(10),
+		Time:      1_700_000_000,
+		Extra:     []byte{byte(dbftutil.ExtraV0)},
+		MixDigest: nc,
+	}
+	h1V1 := makeSignedV1OrV2(dbftutil.ExtraV1, h0, 11)
+	h2V2 := makeSignedV1OrV2(dbftutil.ExtraV2, h1V1, 12)
+	h3V3 := makeV3(h2V2, 13, false)
+	h4V3 := makeV3(h3V3, 14, true)
+	require.True(t, VerifyHeaders([]*types.Header{h0, h1V1, h2V2, h3V3, h4V3}))
+
+	// Downgrades across all versions (1->0, 2->0, 2->1, 3->0, 3->1, 3->2) must be rejected.
+	require.False(t, VerifyHeaders([]*types.Header{h1V1, makeSignedV0(h1V1, 12)}), "V1 -> V0 downgrade must fail")
+	require.False(t, VerifyHeaders([]*types.Header{h2V2, makeSignedV0(h2V2, 13)}), "V2 -> V0 downgrade must fail")
+	require.False(t, VerifyHeaders([]*types.Header{h2V2, makeSignedV1OrV2(dbftutil.ExtraV1, h2V2, 13)}), "V2 -> V1 downgrade must fail")
+
+	// Zero-key ExtraV3 downgrade bridge attack: [trustedV2, fakeV3(attackerNC), fakeV0/V1/V2(attackerKey)].
+	require.False(t, VerifyHeaders([]*types.Header{h2V2, h3V3, makeSignedV0(h3V3, 14)}), "V3 -> V0 downgrade bridge must fail")
+	require.False(t, VerifyHeaders([]*types.Header{h2V2, h3V3, makeSignedV1OrV2(dbftutil.ExtraV1, h3V3, 14)}), "V3 -> V1 downgrade bridge must fail")
+	require.False(t, VerifyHeaders([]*types.Header{h2V2, h3V3, makeSignedV1OrV2(dbftutil.ExtraV2, h3V3, 14)}), "V3 -> V2 downgrade bridge must fail")
+	require.False(t, VerifyHeaders([]*types.Header{h3V3, h4V3, makeSignedV0(h4V3, 15)}), "post-V3 -> V0 downgrade must fail")
 }

@@ -47,6 +47,16 @@ func VerifyHeaders(headers []*types.Header) bool {
 		if err != nil {
 			return false
 		}
+		parentExtra := dbftutil.Extra(parent.Extra)
+		pv, err := parentExtra.ParseVersion()
+		if err != nil {
+			return false
+		}
+		// Enforce monotonic non-decreasing Extra versions (ExtraV0 <= ExtraV1 <= ExtraV2 <= ExtraV3)
+		// across all transitions, blocking downgrade bridge attacks such as ExtraV3 -> ExtraV0/V1/V2.
+		if v < pv {
+			return false
+		}
 
 		switch v {
 		case dbftutil.ExtraV0:
@@ -116,11 +126,6 @@ func VerifyHeaders(headers []*types.Header) bool {
 				}
 				// Verify CNs
 				exactConsensus := common.BytesToHash(crypto.Keccak256(addrBytes))
-				parentExtra := dbftutil.Extra(parent.Extra)
-				pv, err := parentExtra.ParseVersion()
-				if err != nil {
-					return false
-				}
 				var expectConsensus common.Hash
 				switch pv {
 				case dbftutil.ExtraV0:
@@ -194,11 +199,6 @@ func VerifyHeaders(headers []*types.Header) bool {
 			}
 			extraNC := common.BytesToHash(extra[dbftutil.ExtraVersionLen+dbftutil.ExtraV3SignatureSchemeLen : dbftutil.HashableExtraV3Len])
 			if current.MixDigest == (common.Hash{}) || extraNC == (common.Hash{}) || current.MixDigest != extraNC {
-				return false
-			}
-			parentExtra := dbftutil.Extra(parent.Extra)
-			pv, err := parentExtra.ParseVersion()
-			if err != nil {
 				return false
 			}
 			if pv != dbftutil.ExtraV3 || parent.Number.Sign() == 0 {
