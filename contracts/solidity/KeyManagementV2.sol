@@ -50,7 +50,7 @@ contract KeyManagementV2 is GovProxyUpgradeable, IKeyManagementV2, IZKDKGV1 {
     mapping(uint => mapping(uint => bytes)) public spvsses;
     // round for verification and key generation
     mapping(uint => mapping(uint => bytes)) public sharedPubs;
-    // aggregated commitments from pvss (96B for legacy BLS rounds) or packed
+    // aggregated commitments from pvss (128B for legacy BLS rounds) or packed
     // ML-KEM-768 committee public keys (n * 1184B for PQ rounds)
     mapping(uint => bytes) public aggregatedCommitments;
     // hash=>used, this is used to prevent reusing and uploading the same public input
@@ -410,40 +410,30 @@ contract KeyManagementV2 is GovProxyUpgradeable, IKeyManagementV2, IZKDKGV1 {
 
         uint n = IGovernance(GOV).consensusSize();
         uint nextRound = roundNumber + 1;
-        _tryPackPendingPQKeys(nextRound, n);
-        if (_isPQRoundPacked(nextRound, n)) {
+        if (_tryPackPendingPQKeys(nextRound, n)) {
             _recordAndSetToNewRound(targetHeight);
         } else {
             _dropAndSetToLatestRound(targetHeight);
         }
     }
 
-    function _isPQRoundPacked(uint round, uint n) internal view returns (bool) {
-        if (n == 0) {
-            return false;
-        }
-        bytes memory raw = aggregatedCommitments[round];
-        if (raw.length != n * 32) {
-            return false;
-        }
-        bytes32 firstHash;
-        assembly {
-            firstHash := mload(add(raw, 32))
-        }
-        return pqKemByHash[firstHash].length == PQ_KEM_PK_SIZE;
-    }
-
-    function _tryPackPendingPQKeys(uint round, uint n) internal {
+    function _tryPackPendingPQKeys(
+        uint round,
+        uint n
+    ) internal returns (bool) {
         address[] memory pendingConsensus = IGovernance(GOV)
             .getPendingConsensus();
         if (pendingConsensus.length != n || n == 0) {
-            return;
+            return false;
         }
         bytes memory packedHashes = new bytes(n * 32);
         for (uint i = 0; i < n; i++) {
             bytes32 keyHash = pqKemKeyHashes[pendingConsensus[i]];
-            if (keyHash == bytes32(0)) {
-                return;
+            if (
+                keyHash == bytes32(0) ||
+                pqKemByHash[keyHash].length != PQ_KEM_PK_SIZE
+            ) {
+                return false;
             }
             uint dstOff = 32 + i * 32;
             assembly {
@@ -451,6 +441,7 @@ contract KeyManagementV2 is GovProxyUpgradeable, IKeyManagementV2, IZKDKGV1 {
             }
         }
         aggregatedCommitments[round] = packedHashes;
+        return true;
     }
 
     function isRoundNumberIncreased(
@@ -669,6 +660,7 @@ contract KeyManagementV2 is GovProxyUpgradeable, IKeyManagementV2, IZKDKGV1 {
                 delete recoverMsgs[round][i][j];
             }
         }
+        delete aggregatedCommitments[round];
         roundNumberOfEpochs[targetHeight] = roundNumber;
     }
 
