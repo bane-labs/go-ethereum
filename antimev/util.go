@@ -111,7 +111,8 @@ func abs(a int) int {
 	return a
 }
 
-// writeFileAtPath within the directory given the desired path, filename, and raw data.
+// writeFileAtPath atomically writes raw data with 0600 permissions into the
+// target directory via temp file + fsync + rename.
 func writeFileAtPath(filePath, fileName string, data []byte) error {
 	hasDir, err := hasDir(filePath)
 	if err != nil {
@@ -122,11 +123,36 @@ func writeFileAtPath(filePath, fileName string, data []byte) error {
 			return err
 		}
 	}
-	fullPath := filepath.Join(filePath, fileName)
-	if err := os.WriteFile(fullPath, data, 0600); err != nil {
+	tmp, err := os.CreateTemp(filePath, "."+fileName+".*.tmp")
+	if err != nil {
 		return err
 	}
-
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(filePath, fileName)); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 

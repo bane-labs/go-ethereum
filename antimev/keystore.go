@@ -86,7 +86,6 @@ func (ks *KeyStore) Reset(round int) {
 
 // Load loads hex-encoded anti-MEV keystore from the provided filepath.
 func (ks *KeyStore) Load(password string) error {
-	ks.password = password
 	encoded, err := readFileAtPath(filepath.Dir(ks.path), filepath.Base(ks.path))
 	if err != nil {
 		return err
@@ -97,7 +96,7 @@ func (ks *KeyStore) Load(password string) error {
 	}
 	// Extract the validator signing private key from the keystore
 	decryptor := keystorev4.New()
-	enc, err := decryptor.Decrypt(keystoreFile.Crypto, ks.password)
+	enc, err := decryptor.Decrypt(keystoreFile.Crypto, password)
 	if err != nil {
 		return ErrKeystoreDecryption
 	}
@@ -105,7 +104,11 @@ func (ks *KeyStore) Load(password string) error {
 	if err := json.Unmarshal(enc, store); err != nil {
 		return err
 	}
-	return ks.fromAux(store)
+	if err := ks.fromAux(store); err != nil {
+		return err
+	}
+	ks.password = password
+	return nil
 }
 
 // Copy creates a deep copy of KeyStore.

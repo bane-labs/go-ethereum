@@ -65,8 +65,13 @@ type commitWitnessEngine interface {
 	SaveCommitWitness(hash common.Hash, witness []byte)
 }
 
+type commitWitnessFetcher interface {
+	FetchCommitWitness(header *types.Header) []byte
+}
+
 // verifyAndSaveCommitWitness verifies an ExtraV3 block's off-header CommitWitness
-// (requiring it to be present and valid) and persists it for future LastCommit use.
+// (fetching it from local storage or BEACON4 peers when missing, e.g. blocks
+// pulled via NewBlockHashes) and persists it for future LastCommit use.
 func (b *Beacon) verifyAndSaveCommitWitness(block *types.Block) error {
 	header := block.Header()
 	if !dbftutil.IsExtraV3(header.Extra) {
@@ -76,10 +81,16 @@ func (b *Beacon) verifyAndSaveCommitWitness(block *types.Block) error {
 	if !ok {
 		return nil
 	}
-	if err := eng.VerifyCommitWitness(b.chain, header, block.CommitWitness()); err != nil {
+	witness := block.CommitWitness()
+	if len(witness) == 0 {
+		if fetcher, ok := b.chain.Engine().(commitWitnessFetcher); ok {
+			witness = fetcher.FetchCommitWitness(header)
+		}
+	}
+	if err := eng.VerifyCommitWitness(b.chain, header, witness); err != nil {
 		return err
 	}
-	eng.SaveCommitWitness(block.Hash(), block.CommitWitness())
+	eng.SaveCommitWitness(block.Hash(), witness)
 	return nil
 }
 
@@ -164,8 +175,9 @@ func (b *Beacon) InformNewBlock(block *types.Block) error {
 		return b.InsertBlock(block)
 	}
 	// When the parent is already on our local chain, verify header and ExtraV3
-	// CommitWitness BEFORE notifying the synchronizer so a spoofed tip cannot
-	// pollute synchronizer.latestHead.
+	// CommitWitness and insert directly (updating the synchronizer on success)
+	// so a spoofed tip cannot pollute synchronizer.latestHead and a verified
+	// transition ExtraV3 block does not trigger a spurious light sync.
 	if block.ParentHash() == b.chain.CurrentBlock().Hash() {
 		if err := b.chain.Engine().VerifyHeader(b.chain, block.Header()); err != nil {
 			return err
@@ -173,10 +185,7 @@ func (b *Beacon) InformNewBlock(block *types.Block) error {
 		if err := b.verifyAndSaveCommitWitness(block); err != nil {
 			return err
 		}
-		if err := b.synchronizer.NotifyNewHead(block); err != nil {
-			return err
-		}
-		return b.miner.DispatchBlock(block, true)
+		return b.InsertBlock(block)
 	}
 	return b.synchronizer.NotifyNewHead(block)
 }

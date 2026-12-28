@@ -10,7 +10,6 @@ import (
 
 	beaconSync "github.com/ethereum/go-ethereum/beacon/impl/synchronizer"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/consensus/dbft/light"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
@@ -34,26 +33,39 @@ type beaconLightRequest struct {
 	count int    // Number of headers requested
 }
 
+type syncAction uint8
+
+const (
+	syncContinue syncAction = iota
+	syncRestartWindow
+	syncComplete
+)
+
 // headerResponse is an already verified remote response to a header request.
 type beaconLightResponse struct {
 	peer           *peerConnection // Peer from which this response originates
 	reqid          uint64          // Request ID that this response fulfils
+	head           uint64          // Requested head number (used when headers is empty)
 	headers        []*types.Header // Chain of headers
 	metas          []common.Hash   // Metadata of the header chain
+	certified      int             // Highest cryptographically certified index in headers (0 = no progress)
 	finalizedBlock *types.Block    // Finalized block corresponding to the header batch
 	latestBlock    *types.Block    // Latest block corresponding to the header batch
 }
 
 type beaconLightSyncer struct {
 	trustedHeader *types.Header                  // The header that has been extended to
+	lastFinalized *types.Block                   // Last finalized block passed to extend without complete=true
+	lastLatest    *types.Block                   // Last latest block passed to extend without complete=true
 	startHead     uint64                         // The head number of the first header batch to request
 	requests      map[uint64]*beaconLightRequest // Map of pending header requests, keyed by request ID for easy lookup on response
 	requestFails  chan *beaconLightRequest       // Channel to receive failed requests for rescheduling
 	responses     chan *beaconLightResponse      // Channel to receive successful responses for processing
 
-	peers *peerSet                   // Set of peers we can sync from
-	idles map[string]*peerConnection // Map of idle peers available for assignment, keyed by peer ID for easy lookup
-	drop  peerDropFn                 // Drops a peer for misbehaving
+	peers     *peerSet                   // Set of peers we can sync from
+	idles     map[string]*peerConnection // Map of idle peers available for assignment, keyed by peer ID for easy lookup
+	exhausted map[string]struct{}        // Peers that already reported no further progress in the current sync cycle
+	drop      peerDropFn                 // Drops a peer for misbehaving
 
 	scratchSpace  []*beaconLightResponse // Scratch space to accumulate response in (first = recent)
 	scratchOwners []string               // Peer IDs owning chunks of the scratch space (pend or delivered)
@@ -71,6 +83,7 @@ func newBeaconLightSyncer(peers *peerSet, drop peerDropFn, terminate chan struct
 		requestFails: make(chan *beaconLightRequest),
 		responses:    make(chan *beaconLightResponse),
 		idles:        make(map[string]*peerConnection),
+		exhausted:    make(map[string]struct{}),
 		peers:        peers,
 		drop:         drop,
 		terminate:    terminate,
@@ -92,6 +105,28 @@ func (b *beaconLightSyncer) loop(start chan *types.Header) error {
 
 	completed := true
 	var cancel chan struct{}
+	finishSync := func() {
+		// Call the complete callback and close the cancel channel to stop the sync
+		b.complete()
+		completed = true
+		close(cancel)
+		// Reset the state and wait for a new start signal to recover
+		b.requests = make(map[uint64]*beaconLightRequest)
+		b.exhausted = make(map[string]struct{})
+		b.scratchSpace = nil
+		b.scratchHead = 0
+		b.scratchOwners = nil
+		b.lastFinalized = nil
+		b.lastLatest = nil
+		b.startHead = 0
+		log.Info("Beacon light sync complete", "head", b.trustedHeader.Number.Uint64())
+	}
+	checkExhaustedComplete := func() {
+		if !completed && len(b.requests) == 0 && len(b.idles) == 0 && len(b.peers.AllPeers()) > 0 && !b.hasNonExhaustedPeers() {
+			b.flushPendingExtend()
+			finishSync()
+		}
+	}
 	for {
 		if !completed {
 			b.assignTasks(b.responses, b.requestFails, cancel)
@@ -104,47 +139,52 @@ func (b *beaconLightSyncer) loop(start chan *types.Header) error {
 			peerid := event.peer.id
 			if event.join {
 				log.Debug("Joining beacon light sync peer", "id", peerid)
+				delete(b.exhausted, peerid)
 				b.idles[peerid] = event.peer
 			} else {
 				log.Debug("Leaving beacon light sync peer", "id", peerid)
 				b.revertRequests(peerid)
 				delete(b.idles, peerid)
+				delete(b.exhausted, peerid)
+				checkExhaustedComplete()
 			}
 		case header, ok := <-start:
 			if !ok {
 				return nil
 			}
 			log.Info("Starting beacon light sync", "head", header.Number.Uint64())
-			// If the header is newer than the current trusted header, update the trusted header and start syncing
+			if !completed && cancel != nil {
+				close(cancel)
+			}
 			b.trustedHeader = header
-			b.startHead = header.Number.Uint64()
+			b.lastFinalized = nil
+			b.lastLatest = nil
+			b.requests = make(map[uint64]*beaconLightRequest)
+			b.exhausted = make(map[string]struct{})
+			b.resetIdles()
+			b.resetScratch(header.Number.Uint64())
 			completed = false
 			cancel = make(chan struct{})
-
-			b.scratchSpace = make([]*beaconLightResponse, beaconSync.ScratchSpaceLen)
-			b.scratchOwners = make([]string, beaconSync.ScratchSpaceLen)
-			b.scratchHead = header.Number.Uint64()
 		case req := <-b.requestFails:
 			b.revertRequest(req)
+			checkExhaustedComplete()
 
 		case res := <-b.responses:
-			if shouldComplete, err := b.processResponse(res); err != nil {
-				// If the response is invalid, ignore it
+			action, err := b.processResponse(res)
+			if err != nil {
 				log.Debug("Invalid beacon light response received", "err", err)
-			} else if shouldComplete {
-				// Call the complete callback and close the cancel channel to stop the sync
-				b.complete()
-				completed = true
-				close(cancel)
-				// Reset the state and wait for a new start signal to recover
-				b.requests = make(map[uint64]*beaconLightRequest)
-				b.scratchSpace = nil
-				b.scratchHead = 0
-				b.scratchOwners = nil
-				b.startHead = 0
-				log.Info("Beacon light sync complete", "head", b.trustedHeader.Number.Uint64())
+				continue
 			}
-			// Otherwise there's still work to do, loop and repeat
+			switch action {
+			case syncRestartWindow:
+				close(cancel)
+				cancel = make(chan struct{})
+				b.requests = make(map[uint64]*beaconLightRequest)
+				b.resetIdles()
+				b.resetScratch(b.trustedHeader.Number.Uint64())
+			case syncComplete:
+				finishSync()
+			}
 
 		case <-b.terminate:
 			return nil
@@ -273,26 +313,36 @@ func (b *beaconLightSyncer) executeTask(peer *peerConnection, req *beaconLightRe
 
 		switch {
 		case len(headers) == 0:
-			// Since we don't know the latest block height, the current termination
-			// method is rather rudimentary. It uses the returned number to determine
-			// whether to end or not. So this might be normal. Let's have it retry.
 			res.Done <- nil
-			b.scheduleRevertRequest(req)
-		case headers[0].Number.Uint64() != req.head:
-			// Header batch anchored at non-requested number
-			peer.log.Debug("Invalid header response head", "have", headers[0].Number, "want", req.head)
-			res.Done <- errors.New("invalid header batch anchor")
+			select {
+			case req.deliver <- &beaconLightResponse{
+				peer:  peer,
+				reqid: req.id,
+				head:  req.head,
+			}:
+			case <-req.cancel:
+			}
+		case headers[0].Number == nil || headers[0].Number.Uint64() != req.head || len(headers) > req.count:
+			// Header batch anchored at non-requested number or exceeds requested count
+			peer.log.Debug("Invalid header response", "have", headers[0].Number, "want", req.head, "count", len(headers), "max", req.count)
+			res.Done <- errors.New("invalid header batch")
 			b.scheduleRevertRequest(req)
 		default:
 			res.Done <- nil
 
-			// If there's no new headers to sync (ExtraV3 requires at least 3 headers
-			// [H_0, H_1, H_2] to certify H_1 via H_2's LastCommit against H_0).
-			if len(metas) < 2 || (len(metas) == 2 && dbftutil.IsExtraV3(headers[1].Extra)) {
+			certified, ok := light.VerifyHeadersCertified(headers)
+			if !ok {
+				log.Debug("Received invalid new headers", "start", headers[0].Hash(), "end", headers[len(headers)-1].Hash())
+				b.scheduleRevertRequest(req)
+				b.drop(peer.id)
+				return
+			}
+			if certified == 0 {
 				select {
 				case req.deliver <- &beaconLightResponse{
 					peer:    peer,
 					reqid:   req.id,
+					head:    req.head,
 					headers: headers,
 					metas:   metas,
 				}:
@@ -300,23 +350,15 @@ func (b *beaconLightSyncer) executeTask(peer *peerConnection, req *beaconLightRe
 				}
 				return
 			}
-			// Verifiy based on our light client rules, if it fails, retry
-			valid := light.VerifyHeaders(headers)
-			if !valid {
-				log.Debug("Received invalid new headers", "start", headers[0].Hash(), "end", headers[len(headers)-1].Hash())
-				b.scheduleRevertRequest(req)
-				b.drop(peer.id)
-				return
-			}
 
-			// If the verification is successful, update the trusted hash and repeat until
-			// the light chain is extended. Here we take n-1, since n may get reorg
-			b.rebuildBlocks(peer, req, headers, metas)
+			// Verification succeeded with certified >= 1. Rebuild finalized (n-1)
+			// and latest (n) blocks for BeaconExtend.
+			b.rebuildBlocks(peer, req, headers, metas, certified)
 		}
 	}
 }
 
-func (b *beaconLightSyncer) rebuildBlocks(peer *peerConnection, req *beaconLightRequest, headers []*types.Header, metas []common.Hash) {
+func (b *beaconLightSyncer) rebuildBlocks(peer *peerConnection, req *beaconLightRequest, headers []*types.Header, metas []common.Hash, certified int) {
 	const expectedResponseNum = 2 // We expect to receive 2 blocks, one for the trusted block and one for the latest block
 	trusted := headers[len(headers)-2]
 	latest := headers[len(headers)-1]
@@ -449,6 +491,8 @@ func (b *beaconLightSyncer) rebuildBlocks(peer *peerConnection, req *beaconLight
 		body, err := decodeBody(header, i)
 		if err != nil {
 			log.Debug("Failed to decode body", "err", err)
+			b.scheduleRevertRequest(req)
+			b.drop(peer.id)
 			return
 		}
 		decodedBodies[i] = body
@@ -457,11 +501,13 @@ func (b *beaconLightSyncer) rebuildBlocks(peer *peerConnection, req *beaconLight
 	var bals []*bal.BlockAccessList
 	select {
 	case <-req.cancel:
+		b.scheduleRevertRequest(req)
 		return
 	case bals = <-balsCh:
 	}
 	if len(bals) != expectedResponseNum {
 		log.Error("Received invalid number of new BALs", "len", len(bals))
+		b.scheduleRevertRequest(req)
 		return
 	}
 
@@ -481,8 +527,10 @@ func (b *beaconLightSyncer) rebuildBlocks(peer *peerConnection, req *beaconLight
 	case req.deliver <- &beaconLightResponse{
 		peer:           peer,
 		reqid:          req.id,
+		head:           req.head,
 		headers:        headers,
 		metas:          metas,
+		certified:      certified,
 		finalizedBlock: finalizedBlock,
 		latestBlock:    latestBlock,
 	}:
@@ -660,52 +708,117 @@ func (b *beaconLightSyncer) revertRequest(req *beaconLightRequest) {
 	if head != b.startHead {
 		head += rollBackBlocks
 	}
-	b.scratchOwners[(head-b.scratchHead)/beaconSync.ExpectedHeadersNum] = ""
+	idx := (head - b.scratchHead) / beaconSync.ExpectedHeadersNum
+	b.scratchOwners[idx] = ""
+	// If slot 0 was freed and no peers remain idle/active (e.g. other peers
+	// returned empty on higher speculative slots), restore other connected peers
+	// so slot 0 can be retried without stalling.
+	if idx == 0 && len(b.idles) == 0 && len(b.requests) == 0 {
+		for _, peer := range b.peers.AllPeers() {
+			if peer.id == req.peer {
+				continue
+			}
+			if _, done := b.exhausted[peer.id]; !done {
+				b.idles[peer.id] = peer
+			}
+		}
+	}
 }
 
-func (b *beaconLightSyncer) processResponse(res *beaconLightResponse) (completed bool, err error) {
-	res.peer.log.Trace("Processing header response", "head", res.headers[0].Number, "hash", res.headers[0].Hash(), "count", len(res.headers))
+func (b *beaconLightSyncer) resetIdles() {
+	clear(b.idles)
+	for _, peer := range b.peers.AllPeers() {
+		if _, done := b.exhausted[peer.id]; !done {
+			b.idles[peer.id] = peer
+		}
+	}
+}
 
-	// Whether the response is valid, we can mark the peer as idle and notify
-	// the scheduler to assign a new task. If the response is invalid, we'll
-	// drop the peer in a bit.
-	b.idles[res.peer.id] = res.peer
+func (b *beaconLightSyncer) resetScratch(head uint64) {
+	b.startHead = head
+	b.scratchHead = head
+	b.scratchSpace = make([]*beaconLightResponse, beaconSync.ScratchSpaceLen)
+	b.scratchOwners = make([]string, beaconSync.ScratchSpaceLen)
+}
 
+func (b *beaconLightSyncer) hasNonExhaustedPeers() bool {
+	for _, peer := range b.peers.AllPeers() {
+		if _, done := b.exhausted[peer.id]; !done {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *beaconLightSyncer) flushPendingExtend() {
+	if b.lastFinalized != nil && b.lastLatest != nil {
+		_, _ = b.extend([]*types.Header{b.lastFinalized.Header()}, b.lastFinalized, b.lastLatest, true)
+	}
+}
+
+func (b *beaconLightSyncer) processResponse(res *beaconLightResponse) (syncAction, error) {
 	// Ensure the response is for a valid request
 	if _, ok := b.requests[res.reqid]; !ok {
-		// Some internal accounting is broken. A request either times out or it
-		// gets fulfilled successfully. It should not be possible to deliver a
-		// response to a non-existing request.
 		res.peer.log.Error("Unexpected header packet")
-		return false, errors.New("Unexpected header packet")
+		return syncContinue, errors.New("Unexpected header packet")
 	}
 	delete(b.requests, res.reqid)
 
-	head := res.headers[0].Number.Uint64()
+	head := res.head
+	if len(res.headers) > 0 {
+		head = res.headers[0].Number.Uint64()
+	}
 	if head != b.startHead {
 		head += rollBackBlocks
 	}
-	b.scratchSpace[(head-b.scratchHead)/beaconSync.ExpectedHeadersNum] = res
+	idx := (head - b.scratchHead) / beaconSync.ExpectedHeadersNum
+
+	if len(res.headers) == 0 {
+		b.scratchOwners[idx] = ""
+		if idx == 0 {
+			// Peer cannot even serve trustedHeader; mark exhausted and try other peers.
+			b.exhausted[res.peer.id] = struct{}{}
+			delete(b.idles, res.peer.id)
+			if b.hasNonExhaustedPeers() {
+				return syncRestartWindow, nil
+			}
+			b.flushPendingExtend()
+			return syncComplete, nil
+		}
+		// Speculative future window beyond this peer's tip: keep it out of idles
+		// for this window so it does not spin on idx > 0.
+		return syncContinue, nil
+	}
+
+	res.peer.log.Trace("Processing header response", "head", res.headers[0].Number, "hash", res.headers[0].Hash(), "count", len(res.headers))
+	if _, done := b.exhausted[res.peer.id]; !done {
+		b.idles[res.peer.id] = res.peer
+	}
+	b.scratchSpace[idx] = res
 
 	// If there's still a gap in the head of the scratch space, abort
 	if b.scratchSpace[0] == nil {
-		return false, nil
+		return syncContinue, nil
 	}
 	// Try to consume any head headers, validating the boundary conditions
 	for b.scratchSpace[0] != nil {
 		nextResp := b.scratchSpace[0]
-		if len(nextResp.metas) < 2 || (len(nextResp.metas) == 2 && dbftutil.IsExtraV3(nextResp.headers[1].Extra)) {
-			// Nothing to extend, and wait for a new start signal to recover
-			return true, nil
-		}
-
 		if b.trustedHeader.Hash() != nextResp.metas[0] {
 			log.Debug("Received invalid new headers start", "want", b.trustedHeader.Hash(), "have", nextResp.metas[0])
 
-			b.scratchSpace[0] = nil
-			b.drop(b.scratchOwners[0])
-			b.scratchOwners[0] = ""
-			break
+			b.exhausted[nextResp.peer.id] = struct{}{}
+			delete(b.idles, nextResp.peer.id)
+			b.drop(nextResp.peer.id)
+			return syncRestartWindow, nil
+		}
+		if nextResp.certified == 0 {
+			b.exhausted[nextResp.peer.id] = struct{}{}
+			delete(b.idles, nextResp.peer.id)
+			if b.hasNonExhaustedPeers() {
+				return syncRestartWindow, nil
+			}
+			b.flushPendingExtend()
+			return syncComplete, nil
 		}
 
 		log.Debug("Successfully fetch light headers", "start", nextResp.headers[0].Hash(), "blocks", len(nextResp.headers))
@@ -714,20 +827,27 @@ func (b *beaconLightSyncer) processResponse(res *beaconLightResponse) (completed
 		if b.scratchHead != b.startHead {
 			requestCount += rollBackBlocks
 		}
-		if len(nextResp.metas) < requestCount {
-			completed = true
+		shortBatch := len(nextResp.metas) < requestCount
+		if shortBatch {
+			b.exhausted[nextResp.peer.id] = struct{}{}
+			delete(b.idles, nextResp.peer.id)
 		}
+		complete := shortBatch && !b.hasNonExhaustedPeers()
 		// Try to extend the chain trusted to pending headers from the network
-		var linked bool
-		var err error
-		if linked, err = b.extend(nextResp.headers, nextResp.finalizedBlock, nextResp.latestBlock, completed); err != nil {
+		linked, err := b.extend(nextResp.headers, nextResp.finalizedBlock, nextResp.latestBlock, complete)
+		if err != nil {
 			// Wait for a new start signal to recover
-			return true, nil
+			return syncComplete, nil
 		}
 		b.trustedHeader = nextResp.headers[len(nextResp.headers)-2]
-		// If the chain is not extended and we have more headers, keep consuming, otherwise wait for the next batch to extend
-		if completed || linked {
-			return true, nil
+		b.lastFinalized = nextResp.finalizedBlock
+		b.lastLatest = nextResp.latestBlock
+		if complete || linked {
+			return syncComplete, nil
+		}
+		if shortBatch {
+			// This peer reached its tip, but other connected peers remain unchecked.
+			return syncRestartWindow, nil
 		}
 
 		// Response consumed, shift the download window forward
@@ -738,7 +858,7 @@ func (b *beaconLightSyncer) processResponse(res *beaconLightResponse) (completed
 
 		b.scratchHead += beaconSync.ExpectedHeadersNum
 	}
-	return false, nil
+	return syncContinue, nil
 }
 
 // BeaconLightSync is a light client protocol for only dBFT to verify the beacon

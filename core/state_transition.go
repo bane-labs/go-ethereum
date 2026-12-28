@@ -638,7 +638,7 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 				if overflow {
 					return fmt.Errorf("invalid minGasTipCap: %v", minGasTipCap)
 				}
-				if antimev.IsEnvelopeToAddress(msg.To) && antimev.IsEnvelopeData(msg.Data) {
+				if antimev.IsEnvelopeToAddress(msg.To) && antimev.IsEnvelopeDataForHeight(st.evm.ChainConfig(), st.evm.Context.BlockNumber, msg.Data) {
 					var envelopeGasLimit = st.state.GetState(systemcontracts.PolicyProxyHash, systemcontracts.GetMaxEnvelopeGasLimitStateHash()).Big()
 					if new(big.Int).SetUint64(msg.GasLimit).Cmp(envelopeGasLimit) > 0 {
 						return fmt.Errorf("%w: address %v, gasLimit %v, policy maxEnvelopeGasLimit %v, ", ErrGasLimitReached, msg.From.Hex(), msg.GasLimit,

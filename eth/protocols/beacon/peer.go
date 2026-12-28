@@ -191,11 +191,15 @@ func (p *Peer) AsyncSendNewBlockHash(block *types.Block) {
 func (p *Peer) SendNewBlock(block *types.Block, td *big.Int) error {
 	// Mark all the block hash as known, but ensure we don't overflow our limits
 	p.knownBlocks.Add(block.Hash())
+	var witness []byte
+	if p.version >= BEACON4 {
+		witness = block.CommitWitness()
+	}
 	return p2p.Send(p.rw, NewBlockMsg, &NewBlockPacket{
 		Block:         block,
 		TD:            td,
 		AccessList:    block.AccessList(),
-		CommitWitness: block.CommitWitness(),
+		CommitWitness: witness,
 	})
 }
 

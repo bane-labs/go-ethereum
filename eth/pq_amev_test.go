@@ -118,7 +118,7 @@ func TestVerifyInboundPQSidecarHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PQEncryptTx: %v", err)
 		}
-		sig, err := crypto.Sign(antimev.PQUploadAuthDigest(epoch, sidecarHash).Bytes(), priv)
+		sig, err := crypto.Sign(antimev.PQUploadAuthDigest(bc.Config().ChainID, epoch, sidecarHash).Bytes(), priv)
 		if err != nil {
 			t.Fatalf("Sign: %v", err)
 		}
@@ -192,7 +192,7 @@ func TestVerifyInboundPQSidecarHardening(t *testing.T) {
 	badRaw := append([]byte(nil), validPkt.Raw...)
 	badRaw[len(badRaw)-1] ^= 0xff
 	badHash := antimev.ComputePQSidecarHash(badRaw)
-	badRawSig, err := crypto.Sign(antimev.PQUploadAuthDigest(currentRound, badHash).Bytes(), fundedKey)
+	badRawSig, err := crypto.Sign(antimev.PQUploadAuthDigest(bc.Config().ChainID, currentRound, badHash).Bytes(), fundedKey)
 	if err != nil {
 		t.Fatalf("Sign(badRaw): %v", err)
 	}
@@ -278,7 +278,7 @@ func TestUploadPQEnvelopeRateLimitAndTOCTOU(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PQEncryptTx: %v", err)
 	}
-	sig, err := crypto.Sign(antimev.PQUploadAuthDigest(currentRound, sidecarHash).Bytes(), userKey)
+	sig, err := crypto.Sign(antimev.PQUploadAuthDigest(bc.Config().ChainID, currentRound, sidecarHash).Bytes(), userKey)
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
@@ -322,7 +322,7 @@ func TestUploadPQEnvelopeRateLimitAndTOCTOU(t *testing.T) {
 	badRaw := append([]byte(nil), rawSidecar...)
 	badRaw[len(badRaw)-1] ^= 0xff
 	badHash := antimev.ComputePQSidecarHash(badRaw)
-	badSig, err := crypto.Sign(antimev.PQUploadAuthDigest(currentRound, badHash).Bytes(), userKey)
+	badSig, err := crypto.Sign(antimev.PQUploadAuthDigest(bc.Config().ChainID, currentRound, badHash).Bytes(), userKey)
 	if err != nil {
 		t.Fatalf("Sign(badRaw): %v", err)
 	}

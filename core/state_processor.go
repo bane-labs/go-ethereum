@@ -133,7 +133,7 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 			execIndex.Store(int64(i))
 		}
 		// Check against envelope number policy
-		if p.chain.Config().IsNeoXAMEV(blockNumber) && antimev.IsEnvelope(tx) {
+		if p.chain.Config().IsNeoXAMEV(blockNumber) && antimev.IsEnvelopeForHeight(p.chain.Config(), blockNumber, tx) {
 			if envelopeCount >= envelopeNumberLimit {
 				return nil, fmt.Errorf("could not apply tx %d [%v]: %w, envelope limit %v", i, tx.Hash().Hex(),
 					ErrEnvelopeNumberLimitReached, envelopeNumberLimit)

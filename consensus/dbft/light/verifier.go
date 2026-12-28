@@ -22,40 +22,71 @@ const SingleCNAddrSigLen = common.AddressLength + crypto.SignatureLength
 const FourCNAddrSigLen = 4*common.AddressLength + 3*crypto.SignatureLength
 const SevenCNAddrSigLen = 7*common.AddressLength + 5*crypto.SignatureLength
 
-// VerifyHeaders performs a light verification of the given headers, which
-// only checks the signatures and NextConsensus, if the signature is valid, then
-// we believe the header is acknowledged by trusted nodes and thus is valid.
+// VerifyHeaders reports whether headers form a valid light-client chain that
+// cryptographically certifies at least one header beyond headers[0] (or has
+// fewer than 2 headers) and does not terminate on an uncertified ExtraV3
+// transition block.
 // Ref https://github.com/bane-labs/go-ethereum/issues/453.
 func VerifyHeaders(headers []*types.Header) bool {
 	if len(headers) < 2 {
 		return true
 	}
+	certified, ok := VerifyHeadersCertified(headers)
+	if !ok || certified == 0 {
+		return false
+	}
+	last := headers[len(headers)-1]
+	prev := headers[len(headers)-2]
+	if dbftutil.IsExtraV3(last.Extra) && (!dbftutil.IsExtraV3(prev.Extra) || prev.Number.Sign() == 0) {
+		return false
+	}
+	return true
+}
+
+// VerifyHeadersCertified validates a contiguous sequence of headers anchored at
+// headers[0] and returns the highest index in headers cryptographically
+// certified against the anchor chain. It returns (-1, false) if any header has
+// an invalid link, version downgrade, malformed extra, or invalid signature.
+//
+// For ExtraV0/V1/V2, each verified header certifies itself (certified = i+1).
+// For ExtraV3, a block is certified by its child's LastCommit against its
+// parent's committed ECDSA NextConsensus (certified = i); a transition ExtraV3
+// block carries no LastCommit and does not advance certified until followed by
+// a valid ExtraV3 child.
+func VerifyHeadersCertified(headers []*types.Header) (int, bool) {
+	if len(headers) < 2 {
+		return 0, true
+	}
+	certified := 0
 	for i, current := range headers[1:] {
 		parent := headers[i]
 		// Check basic
+		if current == nil || parent == nil || current.Number == nil || parent.Number == nil {
+			return -1, false
+		}
 		if current.ParentHash != parent.Hash() {
-			return false
+			return -1, false
 		}
 		if current.Number.Cmp(new(big.Int).Add(parent.Number, big.NewInt(1))) != 0 {
-			return false
+			return -1, false
 		}
 		if current.Time < parent.Time {
-			return false
+			return -1, false
 		}
 		extra := dbftutil.Extra(current.Extra)
 		v, err := extra.ParseVersion()
 		if err != nil {
-			return false
+			return -1, false
 		}
 		parentExtra := dbftutil.Extra(parent.Extra)
 		pv, err := parentExtra.ParseVersion()
 		if err != nil {
-			return false
+			return -1, false
 		}
 		// Enforce monotonic non-decreasing Extra versions (ExtraV0 <= ExtraV1 <= ExtraV2 <= ExtraV3)
 		// across all transitions, blocking downgrade bridge attacks such as ExtraV3 -> ExtraV0/V1/V2.
 		if v < pv {
-			return false
+			return -1, false
 		}
 
 		switch v {
@@ -70,24 +101,24 @@ func VerifyHeaders(headers []*types.Header) bool {
 			case SevenCNAddrSigLen:
 				n, f = 7, 5
 			default:
-				return false
+				return -1, false
 			}
 			// Get CNs and sigs
 			addrBytes := extra[dbftutil.HashableExtraV0Len : dbftutil.HashableExtraV0Len+n*common.AddressLength]
 			sigBytes := extra[dbftutil.HashableExtraV0Len+n*common.AddressLength:]
 			addrs := make([]common.Address, n)
-			for i := range addrs {
-				copy(addrs[i][:], addrBytes[i*common.AddressLength:(i+1)*common.AddressLength])
+			for j := range addrs {
+				copy(addrs[j][:], addrBytes[j*common.AddressLength:(j+1)*common.AddressLength])
 			}
 			sigs := make([][]byte, f)
-			for i := range sigs {
-				sigs[i] = sigBytes[i*crypto.SignatureLength : (i+1)*crypto.SignatureLength]
+			for j := range sigs {
+				sigs[j] = sigBytes[j*crypto.SignatureLength : (j+1)*crypto.SignatureLength]
 			}
 			// Verify CNs
 			exactConsensus := common.BytesToHash(crypto.Keccak256(addrBytes))
 			expectConsensus := parent.MixDigest
 			if exactConsensus != expectConsensus {
-				return false
+				return -1, false
 			}
 			// Get seal hash
 			b := new(bytes.Buffer)
@@ -96,8 +127,9 @@ func VerifyHeaders(headers []*types.Header) bool {
 			hasher.Write(b.Bytes())
 			// Verify sigs
 			if !verifyMultiSigs(hasher.Sum(nil), sigs, addrs) {
-				return false
+				return -1, false
 			}
+			certified = i + 1
 		case dbftutil.ExtraV1, dbftutil.ExtraV2:
 			switch extra.SignatureScheme() {
 			case dbftutil.ExtraV1ECDSAScheme:
@@ -111,18 +143,18 @@ func VerifyHeaders(headers []*types.Header) bool {
 				case SevenCNAddrSigLen:
 					n, f = 7, 5
 				default:
-					return false
+					return -1, false
 				}
 				// Get CNs and sigs
 				addrBytes := extra[dbftutil.HashableExtraV1Len : dbftutil.HashableExtraV1Len+n*common.AddressLength]
 				sigBytes := extra[dbftutil.HashableExtraV1Len+n*common.AddressLength:]
 				addrs := make([]common.Address, n)
-				for i := range addrs {
-					copy(addrs[i][:], addrBytes[i*common.AddressLength:(i+1)*common.AddressLength])
+				for j := range addrs {
+					copy(addrs[j][:], addrBytes[j*common.AddressLength:(j+1)*common.AddressLength])
 				}
 				sigs := make([][]byte, f)
-				for i := range sigs {
-					sigs[i] = sigBytes[i*crypto.SignatureLength : (i+1)*crypto.SignatureLength]
+				for j := range sigs {
+					sigs[j] = sigBytes[j*crypto.SignatureLength : (j+1)*crypto.SignatureLength]
 				}
 				// Verify CNs
 				exactConsensus := common.BytesToHash(crypto.Keccak256(addrBytes))
@@ -133,10 +165,10 @@ func VerifyHeaders(headers []*types.Header) bool {
 				case dbftutil.ExtraV1, dbftutil.ExtraV2:
 					expectConsensus = common.BytesToHash(parent.Extra[2 : 2+common.HashLength])
 				default:
-					return false
+					return -1, false
 				}
 				if exactConsensus != expectConsensus {
-					return false
+					return -1, false
 				}
 				// Get seal hash
 				b := new(bytes.Buffer)
@@ -145,12 +177,13 @@ func VerifyHeaders(headers []*types.Header) bool {
 				hasher.Write(b.Bytes())
 				// Verify sigs
 				if !verifyMultiSigs(hasher.Sum(nil), sigs, addrs) {
-					return false
+					return -1, false
 				}
+				certified = i + 1
 			case dbftutil.ExtraV1ThresholdScheme:
 				// Check format
 				if len(extra) != dbftutil.HashableExtraV1Len+tpke.PublicKeyLen+tpke.SignatureLen {
-					return false
+					return -1, false
 				}
 				// Get global public key and sig
 				pubBytes := extra[dbftutil.HashableExtraV1Len : dbftutil.HashableExtraV1Len+tpke.PublicKeyLen]
@@ -158,18 +191,18 @@ func VerifyHeaders(headers []*types.Header) bool {
 				pk := new(bls12381.G1Affine)
 				_, err := pk.SetBytes(pubBytes)
 				if err != nil {
-					return false
+					return -1, false
 				}
 				sig := new(bls12381.G2Affine)
 				_, err = sig.SetBytes(sigBytes)
 				if err != nil {
-					return false
+					return -1, false
 				}
 				// Verify global public key
 				exactConsensus := common.BytesToHash(crypto.Keccak256(pubBytes))
 				expectConsensus := parent.MixDigest
 				if exactConsensus != expectConsensus {
-					return false
+					return -1, false
 				}
 				// Get seal hash
 				b := new(bytes.Buffer)
@@ -181,40 +214,30 @@ func VerifyHeaders(headers []*types.Header) bool {
 				}
 				// Verify sig
 				if !verifyBLSSig(hash, sig, pk) {
-					return false
+					return -1, false
 				}
+				certified = i + 1
 			default:
-				return false
+				return -1, false
 			}
 		case dbftutil.ExtraV3:
-			// ExtraV3 does not carry block H's own Commit signatures; H is certified
-			// by H+1's LastCommit verified against H-1's committed ECDSA NextConsensus.
-			// Therefore a 2-header ExtraV3 batch [parent, current] has no cryptographic
-			// proof binding current to parent's validator set and must be rejected.
-			if len(headers) < 3 {
-				return false
-			}
 			if extra.SignatureScheme() != dbftutil.ExtraV3ECDSAScheme {
-				return false
+				return -1, false
 			}
 			extraNC := common.BytesToHash(extra[dbftutil.ExtraVersionLen+dbftutil.ExtraV3SignatureSchemeLen : dbftutil.HashableExtraV3Len])
 			if current.MixDigest == (common.Hash{}) || extraNC == (common.Hash{}) || current.MixDigest != extraNC {
-				return false
+				return -1, false
 			}
 			if pv != dbftutil.ExtraV3 || parent.Number.Sign() == 0 {
 				if len(extra) != dbftutil.HashableExtraV3Len {
-					return false
+					return -1, false
 				}
-				// A transition ExtraV3 block carries no LastCommit; it is only
-				// certified when followed by a child ExtraV3 block carrying
-				// LastCommit(current). Never accept it as the sequence tip.
-				if i == len(headers)-2 {
-					return false
-				}
+				// Transition ExtraV3 block carries no LastCommit; it is certified
+				// once followed by a valid ExtraV3 child.
 				continue
 			}
 			if parentExtra.SignatureScheme() != dbftutil.ExtraV3ECDSAScheme {
-				return false
+				return -1, false
 			}
 			var n, f int
 			switch len(extra) - dbftutil.HashableExtraV3Len {
@@ -225,7 +248,7 @@ func VerifyHeaders(headers []*types.Header) bool {
 			case SevenCNAddrSigLen:
 				n, f = 7, 5
 			default:
-				return false
+				return -1, false
 			}
 			addrBytes := extra[dbftutil.HashableExtraV3Len : dbftutil.HashableExtraV3Len+n*common.AddressLength]
 			sigBytes := extra[dbftutil.HashableExtraV3Len+n*common.AddressLength:]
@@ -237,16 +260,18 @@ func VerifyHeaders(headers []*types.Header) bool {
 			for j := range sigs {
 				sigs[j] = sigBytes[j*crypto.SignatureLength : (j+1)*crypto.SignatureLength]
 			}
+			if !verifyMultiSigs(dbft.HonestSealHashV0(parent).Bytes(), sigs, addrs) {
+				return -1, false
+			}
 			// Verify that LastCommit's validator set matches grandparent's committed
-			// ECDSA NextConsensus. For i == 0, len(headers) >= 3 guarantees that i == 1
-			// verifies headers[2]'s LastCommit(headers[1]) against headers[0]'s committed
-			// ECDSA NextConsensus.
+			// ECDSA NextConsensus. Only then is parent (index i) cryptographically
+			// certified against the anchor chain.
 			if i >= 1 {
 				grandparent := headers[i-1]
 				gpExtra := dbftutil.Extra(grandparent.Extra)
 				gpv, err := gpExtra.ParseVersion()
 				if err != nil {
-					return false
+					return -1, false
 				}
 				var expectConsensus common.Hash
 				switch gpv {
@@ -255,20 +280,18 @@ func VerifyHeaders(headers []*types.Header) bool {
 				case dbftutil.ExtraV1, dbftutil.ExtraV2, dbftutil.ExtraV3:
 					expectConsensus = common.BytesToHash(grandparent.Extra[2 : 2+common.HashLength])
 				default:
-					return false
+					return -1, false
 				}
 				if common.BytesToHash(crypto.Keccak256(addrBytes)) != expectConsensus {
-					return false
+					return -1, false
 				}
-			}
-			if !verifyMultiSigs(dbft.HonestSealHashV0(parent).Bytes(), sigs, addrs) {
-				return false
+				certified = i
 			}
 		default:
-			return false
+			return -1, false
 		}
 	}
-	return true
+	return certified, true
 }
 
 func verifyMultiSigs(hash []byte, sigs [][]byte, addrs []common.Address) bool {

@@ -408,7 +408,7 @@ func (b *Block) Uncles() []*Header                { return b.uncles }
 func (b *Block) Transactions() Transactions       { return b.transactions }
 func (b *Block) Withdrawals() Withdrawals         { return b.withdrawals }
 func (b *Block) AccessList() *bal.BlockAccessList { return b.accessList }
-func (b *Block) CommitWitness() []byte            { return b.commitWitness }
+func (b *Block) CommitWitness() []byte            { return slices.Clone(b.commitWitness) }
 
 func (b *Block) Transaction(hash common.Hash) *Transaction {
 	for _, transaction := range b.transactions {
@@ -575,7 +575,7 @@ func NewBlockFromBody(header *Header, body Body, hasher ListHasher) *Block {
 }
 
 // WithSeal returns a new block with the data from b but the header replaced with
-// the sealed one.
+// the sealed one. Any off-header commitWitness is cleared since the block hash changes.
 func (b *Block) WithSeal(header *Header) *Block {
 	return &Block{
 		header:          CopyHeader(header),
@@ -583,22 +583,20 @@ func (b *Block) WithSeal(header *Header) *Block {
 		uncles:          b.uncles,
 		withdrawals:     b.withdrawals,
 		accessList:      b.accessList,
-		commitWitness:   b.commitWitness,
 		txHash:          b.txHash,
 		withdrawalsHash: b.withdrawalsHash,
 	}
 }
 
 // WithBody returns a new block with the original header and a deep copy of the
-// provided body.
+// provided body. Any off-header commitWitness is cleared.
 func (b *Block) WithBody(body Body) *Block {
 	block := &Block{
-		header:        b.header,
-		transactions:  slices.Clone(body.Transactions),
-		uncles:        slices.Clone(body.Uncles),
-		withdrawals:   slices.Clone(body.Withdrawals),
-		accessList:    b.accessList,
-		commitWitness: b.commitWitness,
+		header:       b.header,
+		transactions: slices.Clone(body.Transactions),
+		uncles:       slices.Clone(body.Uncles),
+		withdrawals:  slices.Clone(body.Withdrawals),
+		accessList:   b.accessList,
 	}
 	for i := range body.Uncles {
 		block.uncles[i] = CopyHeader(body.Uncles[i])
@@ -628,7 +626,7 @@ func (b *Block) WithAccessListUnsafe(accessList *bal.BlockAccessList) *Block {
 }
 
 // WithCommitWitness returns a copy of the block carrying an unhashed off-header
-// ExtraV3 commit witness (deep-copied).
+// ExtraV3 commit witness (deep-copied), preserving network receipt metadata.
 func (b *Block) WithCommitWitness(witness []byte) *Block {
 	return &Block{
 		header:          b.header,
@@ -639,18 +637,20 @@ func (b *Block) WithCommitWitness(witness []byte) *Block {
 		commitWitness:   slices.Clone(witness),
 		txHash:          b.txHash,
 		withdrawalsHash: b.withdrawalsHash,
+		ReceivedAt:      b.ReceivedAt,
+		ReceivedFrom:    b.ReceivedFrom,
 	}
 }
 
 // WithWithdrawals returns a copy of the block containing the given withdrawals.
+// Any off-header commitWitness is cleared.
 func (b *Block) WithWithdrawals(withdrawals []*Withdrawal) *Block {
 	block := &Block{
-		header:        b.header,
-		transactions:  b.transactions,
-		uncles:        b.uncles,
-		accessList:    b.accessList,
-		commitWitness: b.commitWitness,
-		txHash:        b.txHash,
+		header:       b.header,
+		transactions: b.transactions,
+		uncles:       b.uncles,
+		accessList:   b.accessList,
+		txHash:       b.txHash,
 	}
 	if withdrawals != nil {
 		block.withdrawals = make([]*Withdrawal, len(withdrawals))

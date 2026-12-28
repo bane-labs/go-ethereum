@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"encoding/binary"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/systemcontracts"
@@ -88,6 +89,24 @@ func IsEnvelope(tx *types.Transaction) bool {
 // IsEnvelopeV1 checks whether a transaction is a legacy V1 BLS Envelope transaction.
 func IsEnvelopeV1(tx *types.Transaction) bool {
 	return EnvelopeVersionOf(tx) == EnvelopeVersionV1
+}
+
+// IsEnvelopeForHeight reports whether tx is an active Envelope format at blockNum:
+// V2 from NeoXPQAMEV onward, V1 before NeoXPQAMEV.
+func IsEnvelopeForHeight(cfg *params.ChainConfig, blockNum *big.Int, tx *types.Transaction) bool {
+	if cfg != nil && cfg.IsNeoXPQAMEV(blockNum) {
+		return IsEnvelopeV2(tx)
+	}
+	return IsEnvelopeV1(tx)
+}
+
+// IsEnvelopeDataForHeight reports whether data matches the active Envelope format at blockNum:
+// V2 from NeoXPQAMEV onward, V1 before NeoXPQAMEV.
+func IsEnvelopeDataForHeight(cfg *params.ChainConfig, blockNum *big.Int, data []byte) bool {
+	if cfg != nil && cfg.IsNeoXPQAMEV(blockNum) {
+		return IsEnvelopeV2Data(data)
+	}
+	return IsEnvelopeV1Data(data)
 }
 
 // IsEnvelopeToAddress checks whether an address pointer has the expected value for

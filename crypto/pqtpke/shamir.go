@@ -21,18 +21,14 @@ func gfAdd(a, b byte) byte {
 	return a ^ b
 }
 
-// gfMul multiplies two elements in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 (0x11b).
+// gfMul multiplies two elements in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 (0x11b)
+// in constant time without secret-dependent branches.
 func gfMul(a, b byte) byte {
 	var res byte
 	for i := 0; i < 8; i++ {
-		if b&1 != 0 {
-			res ^= a
-		}
-		hi := a & 0x80
-		a <<= 1
-		if hi != 0 {
-			a ^= 0x1b
-		}
+		res ^= a & -(b & 1)
+		hi := -(a >> 7)
+		a = (a << 1) ^ (0x1b & hi)
 		b >>= 1
 	}
 	return res
@@ -105,6 +101,9 @@ func SplitShamir(secret []byte, threshold, total int) ([]Share, error) {
 // InterpolateAt evaluates the unique polynomial of degree < threshold passing
 // through the provided shares at targetX.
 func InterpolateAt(shares []Share, threshold int, targetX byte) ([]byte, error) {
+	if threshold < 1 {
+		return nil, fmt.Errorf("invalid threshold %d", threshold)
+	}
 	if len(shares) < threshold {
 		return nil, fmt.Errorf("insufficient shares: got %d, need %d", len(shares), threshold)
 	}
