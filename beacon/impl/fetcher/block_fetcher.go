@@ -89,8 +89,9 @@ type Fetcher struct {
 // headerVerifierFn is a callback type to verify a block's header for fast propagation.
 type headerVerifierFn func(header *types.Header) error
 
-// commitWitnessVerifierFn is an optional callback to verify an ExtraV3 block's off-header CommitWitness.
-type commitWitnessVerifierFn func(block *types.Block) error
+// commitWitnessVerifierFn is an optional callback to verify an ExtraV3 block's
+// off-header CommitWitness and return the block with the verified witness attached.
+type commitWitnessVerifierFn func(block *types.Block) (*types.Block, error)
 
 // BlockBroadcasterFn is a callback type for broadcasting a block to connected peers.
 type BlockBroadcasterFn func(block *types.Block, propagate bool)
@@ -202,11 +203,11 @@ type BlockFetcher struct {
 	verifyHeader         headerVerifierFn        // Checks if a block's headers have a valid proof of work
 	verifyCommitWitness  commitWitnessVerifierFn // Checks an ExtraV3 block's off-header CommitWitness
 	broadcastBlock       BlockBroadcasterFn      // Broadcasts a block to connected peers
-	chainHeight          chainHeightFn          // Retrieves the current chain's height
-	chainFinalizedHeight chainFinalizedHeightFn // Retrieves the current chain's finalized height
-	insertChain          chainInsertFn          // Injects a block into the chain
-	informDownload       downloadInformFn       // Informs a block to the downloader
-	dropPeer             PeerDropFn             // Drops a peer for misbehaving
+	chainHeight          chainHeightFn           // Retrieves the current chain's height
+	chainFinalizedHeight chainFinalizedHeightFn  // Retrieves the current chain's finalized height
+	insertChain          chainInsertFn           // Injects a block into the chain
+	informDownload       downloadInformFn        // Informs a block to the downloader
+	dropPeer             PeerDropFn              // Drops a peer for misbehaving
 
 	fetcher Fetcher // Fetcher functions to retrieve block data from peers
 
@@ -990,11 +991,13 @@ func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
 					}
 				}
 				if f.verifyCommitWitness != nil {
-					if err := f.verifyCommitWitness(block); err != nil {
+					verifiedBlock, err := f.verifyCommitWitness(block)
+					if err != nil {
 						log.Error("Propagated block commit witness verification failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
 						f.dropPeer(peer)
 						return
 					}
+					block = verifiedBlock
 				}
 			}
 			// All ok, quickly propagate to our peers

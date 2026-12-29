@@ -62,36 +62,40 @@ func (b *Beacon) StartSynchronizer(lightSync synchronizer.LightSyncFn) {
 
 type commitWitnessEngine interface {
 	VerifyCommitWitness(chain consensus.ChainHeaderReader, header *types.Header, witness []byte) error
-	SaveCommitWitness(hash common.Hash, witness []byte)
 }
 
 type commitWitnessFetcher interface {
 	FetchCommitWitness(header *types.Header) []byte
 }
 
-// verifyAndSaveCommitWitness verifies an ExtraV3 block's off-header CommitWitness
+// verifyCommitWitness verifies an ExtraV3 block's off-header CommitWitness
 // (fetching it from local storage or BEACON4 peers when missing, e.g. blocks
-// pulled via NewBlockHashes) and persists it for future LastCommit use.
-func (b *Beacon) verifyAndSaveCommitWitness(block *types.Block) error {
+// pulled via NewBlockHashes) and returns the block carrying the verified
+// witness so BlockChain persists it atomically in the block's DB batch.
+func (b *Beacon) verifyCommitWitness(block *types.Block) (*types.Block, error) {
 	header := block.Header()
 	if !dbftutil.IsExtraV3(header.Extra) {
-		return nil
+		return block, nil
 	}
 	eng, ok := b.chain.Engine().(commitWitnessEngine)
 	if !ok {
-		return nil
+		return block, nil
 	}
 	witness := block.CommitWitness()
+	fetched := false
 	if len(witness) == 0 {
 		if fetcher, ok := b.chain.Engine().(commitWitnessFetcher); ok {
 			witness = fetcher.FetchCommitWitness(header)
+			fetched = len(witness) > 0
 		}
 	}
 	if err := eng.VerifyCommitWitness(b.chain, header, witness); err != nil {
-		return err
+		return nil, err
 	}
-	eng.SaveCommitWitness(block.Hash(), witness)
-	return nil
+	if fetched {
+		block = block.WithCommitWitness(witness)
+	}
+	return block, nil
 }
 
 // StartBlockFetcher enables the block fetching functionality of the beacon client.
@@ -104,7 +108,7 @@ func (b *Beacon) StartBlockFetcher(broadcastBlock fetcher.BlockBroadcasterFn, dr
 		VerifyHeader: func(header *types.Header) error {
 			return b.chain.Engine().VerifyHeader(b.chain, header)
 		},
-		VerifyCommitWitness: b.verifyAndSaveCommitWitness,
+		VerifyCommitWitness: b.verifyCommitWitness,
 		ChainHeight: func() uint64 {
 			return b.chain.CurrentBlock().Number.Uint64()
 		},
@@ -172,6 +176,9 @@ func (b *Beacon) ForceBlock(block *types.Block) error {
 // InformNewBlock announces a new but not verifiable block to the synchronizer.
 func (b *Beacon) InformNewBlock(block *types.Block) error {
 	if b.synchronizer == nil {
+		if len(block.CommitWitness()) > 0 {
+			block = block.WithCommitWitness(nil)
+		}
 		return b.InsertBlock(block)
 	}
 	// When the parent is already on our local chain, verify header and ExtraV3
@@ -182,7 +189,8 @@ func (b *Beacon) InformNewBlock(block *types.Block) error {
 		if err := b.chain.Engine().VerifyHeader(b.chain, block.Header()); err != nil {
 			return err
 		}
-		if err := b.verifyAndSaveCommitWitness(block); err != nil {
+		var err error
+		if block, err = b.verifyCommitWitness(block); err != nil {
 			return err
 		}
 		return b.InsertBlock(block)

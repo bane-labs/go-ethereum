@@ -1090,9 +1090,12 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	if err := chain.WaitBlockWrite(ctx, params.BlockHash); err != nil {
 		return engine.PayloadStatusV1{}, engine.GenericServerError.With(err)
 	}
-	if block := chain.GetBlockByHash(params.BlockHash); block != nil {
-		log.Warn("Ignoring already known beacon payload", "number", params.Number, "hash", params.BlockHash, "age", common.PrettyAge(time.Unix(int64(block.Time()), 0)))
-		hash := block.Hash()
+	if existing := chain.GetBlockByHash(params.BlockHash); existing != nil {
+		if w := block.CommitWitness(); len(w) > 0 && len(rawdb.ReadCommitWitness(api.eth.ChainDb(), existing.Hash())) == 0 {
+			rawdb.WriteCommitWitness(api.eth.ChainDb(), existing.Hash(), w)
+		}
+		log.Warn("Ignoring already known beacon payload", "number", params.Number, "hash", params.BlockHash, "age", common.PrettyAge(time.Unix(int64(existing.Time()), 0)))
+		hash := existing.Hash()
 		return engine.PayloadStatusV1{Status: engine.VALID, LatestValidHash: &hash}, nil
 	}
 	// If this block was rejected previously, keep rejecting it
@@ -1125,6 +1128,9 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	}
 	if !chain.HasBlockAndState(block.ParentHash(), block.NumberU64()-1) {
 		api.remoteBlocks.put(block.Hash(), block.Header())
+		if w := block.CommitWitness(); len(w) > 0 {
+			rawdb.WriteCommitWitness(api.eth.ChainDb(), block.Hash(), w)
+		}
 		log.Warn("State not available, ignoring new payload")
 		return engine.PayloadStatusV1{Status: engine.ACCEPTED}, nil
 	}
@@ -1210,6 +1216,12 @@ func (api *ConsensusAPI) delayPayloadImport(block *types.Block) engine.PayloadSt
 	// Stash the block away for a potential forced forkchoice update to it
 	// at a later time.
 	api.remoteBlocks.put(block.Hash(), block.Header())
+	// If the trusted CL attached a verified ExtraV3 CommitWitness for this sync
+	// target, persist it now because eth-protocol syncing will not fetch
+	// off-header commit witnesses for the synced tip.
+	if w := block.CommitWitness(); len(w) > 0 {
+		rawdb.WriteCommitWitness(api.eth.ChainDb(), block.Hash(), w)
+	}
 
 	// Although we don't want to trigger a sync, if there is one already in
 	// progress, try to extend it with the current payload request to relieve

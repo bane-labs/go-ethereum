@@ -39,7 +39,7 @@ func (bq *blockQueue) SetFileSystem(fs FSWriter) {
 // assumed that provided block is sealed and valid.
 func (bq *blockQueue) PutBlock(b *types.Block) error {
 	hash := b.Hash()
-	if bq.chain.HasBlock(hash, b.NumberU64()) {
+	if h := bq.chain.GetHeaderByNumber(b.NumberU64()); h != nil && h.Hash() == hash {
 		return nil
 	}
 

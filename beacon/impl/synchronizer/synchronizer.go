@@ -186,6 +186,11 @@ func validPendingExtraV3Link(parent, current *types.Header) bool {
 // the header chain if possible. If the new head block extends the trusted header
 // chain, then send it to the EL as sync target.
 func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
+	// Strip any unverified peer-supplied CommitWitness; Synchronizer only
+	// attaches cryptographically verified witnesses derived from H+1 LastCommit.
+	if len(block.CommitWitness()) > 0 {
+		block = block.WithCommitWitness(nil)
+	}
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	// Shortcut for an old block.
@@ -222,7 +227,7 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 						}
 						s.clearExtraV3Tips()
 						s.finalize()
-						return s.complete(s.trustedHead)
+						return s.complete(s.trustedHeadWithWitness())
 					}
 				}
 				s.recordExtraV3Tip(block)
@@ -253,7 +258,7 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 				s.latestHead = block
 				s.clearExtraV3Tips()
 				s.finalize()
-				return s.complete(s.trustedHead)
+				return s.complete(s.trustedHeadWithWitness())
 			}
 		} else if dbftutil.IsExtraV3(block.Extra()) {
 			// Check whether block certifies an alternative same-height ExtraV3 tip
@@ -266,7 +271,7 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 				s.latestHead = block
 				s.clearExtraV3Tips()
 				s.finalize()
-				return s.complete(s.trustedHead)
+				return s.complete(s.trustedHeadWithWitness())
 			}
 		}
 	}
@@ -288,7 +293,7 @@ func (s *Synchronizer) NotifyNewHead(block *types.Block) error {
 					s.latestHead = block
 					s.clearExtraV3Tips()
 					s.finalize()
-					return s.complete(s.trustedHead)
+					return s.complete(s.trustedHeadWithWitness())
 				}
 				if !validPendingExtraV3Link(choice.latest.Header(), block.Header()) {
 					return errInvalidLightHeader
@@ -415,7 +420,7 @@ func (s *Synchronizer) BeaconExtend(verifiedHeaders []*types.Header, finalized *
 		// for their parent), so s.latestHead is uncertified until its child arrives.
 		// Dispatch only the certified s.trustedHead to ForceBlock for ExtraV3.
 		if dbftutil.IsExtraV3(s.latestHead.Extra()) {
-			s.complete(s.trustedHead)
+			s.complete(s.trustedHeadWithWitness())
 		} else {
 			// Here we send the latest head, so that the EL can sync to the latest height instead of n-1.
 			// But when updating, we only send the finalized head, because there're new blocks
@@ -427,6 +432,21 @@ func (s *Synchronizer) BeaconExtend(verifiedHeaders []*types.Header, finalized *
 	// The light sync using this callback should stop depends on the connected result,
 	// but should wait for the close signal to close, so that can be restarted when necessary.
 	return connected, nil
+}
+
+// trustedHeadWithWitness returns s.trustedHead with its verified ExtraV3
+// CommitWitness attached from s.latestHead's LastCommit when available, so
+// ForceBlock persists the witness locally without requiring a later peer fetch
+// in dBFT Prepare.
+func (s *Synchronizer) trustedHeadWithWitness() *types.Block {
+	if s.trustedHead != nil && s.latestHead != nil &&
+		dbftutil.IsExtraV3(s.trustedHead.Extra()) &&
+		dbftutil.IsExtraV3(s.latestHead.Extra()) &&
+		s.latestHead.ParentHash() == s.trustedHead.Hash() &&
+		len(s.latestHead.Extra()) > dbftutil.HashableExtraV3Len {
+		return s.trustedHead.WithCommitWitness(s.latestHead.Extra()[dbftutil.HashableExtraV3Len:])
+	}
+	return s.trustedHead
 }
 
 // Stop marks the synchronizer as stopped, and the next notification will trigger

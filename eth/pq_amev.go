@@ -335,6 +335,9 @@ func (b *EthAPIBackend) UploadPQEnvelope(ctx context.Context, args antimev.Uploa
 	}
 	if b.eth.handler != nil {
 		b.eth.handler.AnnouncePQSidecar(verifiedHash)
+		if replay := b.eth.handler.popDeferredPQTxs([]common.Hash{verifiedHash}); len(replay) > 0 && b.eth.handler.txpool != nil {
+			go b.eth.handler.txpool.Add(replay, false)
+		}
 	}
 	return verifiedHash, nil
 }

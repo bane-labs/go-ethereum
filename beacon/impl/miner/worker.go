@@ -223,27 +223,48 @@ func (w *worker) requestWork(timestamp uint64) {
 	}
 	start := time.Now()
 
-	// Wait before acquiring forkMu if the current second has not advanced past head.Time.
-	if head := w.chain.CurrentHeader(); timestamp <= head.Time {
-		timer := time.NewTimer(time.Until(time.Unix(int64(head.Time)+1, int64(10*time.Millisecond))))
-		select {
-		case <-timer.C:
-			timestamp = uint64(time.Now().Unix())
-		case <-w.ctx.Done():
-			timer.Stop()
+	// Wait without holding forkMu until the wall clock strictly exceeds head.Time.
+	// Re-check under forkMu in a loop instead of returning early so backward clock
+	// adjustments (NTP/VM sync) or timer jitter cannot silently drop the sole
+	// sealing request for head and deadlock dBFT in waitForNewSealingProposal.
+	var head *types.Header
+	for {
+		if w.syncing.Load() || !w.isMining() {
 			return
 		}
-	}
+		head = w.chain.CurrentHeader()
+		if now := uint64(time.Now().Unix()); now > timestamp {
+			timestamp = now
+		}
+		if timestamp <= head.Time {
+			wait := time.Until(time.Unix(int64(head.Time)+1, int64(10*time.Millisecond)))
+			if wait <= 0 {
+				wait = 10 * time.Millisecond
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+				timestamp = uint64(time.Now().Unix())
+				continue
+			case <-w.ctx.Done():
+				timer.Stop()
+				return
+			}
+		}
 
-	// Lock to ensure EL RW atomicity, no real reorg happens.
-	w.forkMu.Lock()
+		// Lock to ensure EL RW atomicity, no real reorg happens.
+		w.forkMu.Lock()
+		head = w.chain.CurrentHeader()
+		if now := uint64(time.Now().Unix()); now > timestamp {
+			timestamp = now
+		}
+		if timestamp <= head.Time {
+			w.forkMu.Unlock()
+			continue
+		}
+		break
+	}
 	defer w.forkMu.Unlock()
-
-	// If a newer head arrived before we acquired forkMu, its ChainHeadEvent will trigger a fresh requestWork.
-	head := w.chain.CurrentHeader()
-	if timestamp <= head.Time {
-		return
-	}
 
 	// Trigger payload build through the fork choice request.
 	resp, err := w.sendForkChoice(head, timestamp, true)
@@ -379,9 +400,20 @@ func (w *worker) feedback(block *types.Block, reorgCheck bool) error {
 	w.forkMu.Lock()
 	defer w.forkMu.Unlock()
 
-	// Return if the block is already present in the chain.
-	if w.chain.HasBlock(block.Hash(), block.NumberU64()) {
-		return nil
+	// Return if the block is already on the canonical chain. Checking only HasBlock
+	// would skip sendForkChoice if a previous attempt wrote the block non-canonically
+	// via newPayload but failed before updating the canonical head. If the caller
+	// carries a verified CommitWitness that is missing locally, still forward
+	// newPayload once to persist it before returning.
+	alreadyCanonical := false
+	if h := w.chain.GetHeaderByNumber(block.NumberU64()); h != nil && h.Hash() == block.Hash() {
+		if len(block.CommitWitness()) == 0 {
+			return nil
+		}
+		if eng, ok := w.engine.(interface{ GetCommitWitness(common.Hash) []byte }); !ok || len(eng.GetCommitWitness(block.Hash())) > 0 {
+			return nil
+		}
+		alreadyCanonical = true
 	}
 
 	// Transform from block to execution payload.
@@ -398,10 +430,18 @@ func (w *worker) feedback(block *types.Block, reorgCheck bool) error {
 		}
 		return errors.New("block rejected by EL")
 	}
+	if alreadyCanonical {
+		return nil
+	}
 
 	// Set head based on reorg check. But if the block is not inserted to EL database,
 	// we pass this check. It's possible that the EL needs a force signal to start.
 	if reorgCheck && status.Status == engine.VALID {
+		// newPayload may defer block & TD writes to a background goroutine; wait
+		// for persistence to finish before ForkChoice.ReorgNeeded queries GetTd.
+		if err := w.chain.WaitBlockWrite(w.ctx, block.Hash()); err != nil {
+			return err
+		}
 		reorg, err := w.forker.ReorgNeeded(w.chain.CurrentHeader(), block.Header())
 		if err != nil {
 			return err

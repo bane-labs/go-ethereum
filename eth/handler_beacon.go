@@ -616,6 +616,9 @@ func (h *beaconHandler) handlePendingPQSidecars(peer *beacon.Peer, packet *beaco
 	for _, hash := range added {
 		(*handler)(h).AnnouncePQSidecar(hash)
 	}
+	if replay := (*handler)(h).popDeferredPQTxs(added); len(replay) > 0 && h.txpool != nil {
+		go h.txpool.Add(replay, false)
+	}
 	return nil
 }
 
