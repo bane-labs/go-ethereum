@@ -228,6 +228,10 @@ type handler struct {
 	peers           *peerSet
 	txBroadcastKey  [16]byte
 
+	deferredPQMu      sync.Mutex
+	deferredPQTxs     map[common.Hash]deferredPQTx
+	deferredBySidecar map[common.Hash]map[common.Hash]struct{}
+
 	txsCh        chan core.NewTxsEvent
 	txsSub       event.Subscription
 	blockRange   *blockRangeState
@@ -292,10 +296,40 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	})
 
 	addTxs := func(txs []*types.Transaction) []error {
-		return h.txpool.Add(txs, false)
+		errs := h.txpool.Add(txs, false)
+		var (
+			missingSidecars []common.Hash
+			replay          []*types.Transaction
+		)
+		for i, err := range errs {
+			if !errors.Is(err, antimev.ErrPQSidecarNotFound) {
+				continue
+			}
+			hdr, decErr := antimev.DecodeEnvelopeV2(txs[i])
+			if decErr != nil {
+				continue
+			}
+			firstForSidecar := h.deferPQTx(hdr.SidecarHash, txs[i])
+			if h.beacon != nil && h.beacon.HasPQSidecar(hdr.SidecarHash) {
+				if popped := h.popDeferredPQTxs([]common.Hash{hdr.SidecarHash}); len(popped) > 0 {
+					replay = append(replay, popped...)
+				}
+				continue
+			}
+			if firstForSidecar {
+				missingSidecars = append(missingSidecars, hdr.SidecarHash)
+			}
+		}
+		if len(replay) > 0 && h.txpool != nil {
+			go h.txpool.Add(replay, false)
+		}
+		if len(missingSidecars) > 0 {
+			go h.RequestCachedPQSidecars(missingSidecars)
+		}
+		return errs
 	}
 	validateMeta := func(tx common.Hash, kind byte) error {
-		if h.txpool.Has(tx) || blobBuffer.HasTx(tx) {
+		if h.txpool.Has(tx) || blobBuffer.HasTx(tx) || h.hasDeferredPQTx(tx) {
 			return txpool.ErrAlreadyKnown
 		}
 		if !h.txpool.FilterType(kind) {
@@ -1172,6 +1206,137 @@ func (h *handler) AnnouncePQSidecar(hash common.Hash) {
 		peer.AsyncSendNewPQSidecarHash(hash)
 	}
 	log.Trace("Announced PQ sidecar", "hash", hash, "recipients", len(peers))
+}
+
+const (
+	maxDeferredPQTxs      = 256
+	maxDeferredPerSidecar = 4
+	deferredPQTxTTL       = 15 * time.Second
+)
+
+type deferredPQTx struct {
+	tx          *types.Transaction
+	sidecarHash common.Hash
+	addedAt     time.Time
+}
+
+func (h *handler) removeDeferredPQTxLocked(txHash common.Hash, sidecarHash common.Hash) {
+	delete(h.deferredPQTxs, txHash)
+	if set, ok := h.deferredBySidecar[sidecarHash]; ok {
+		delete(set, txHash)
+		if len(set) == 0 {
+			delete(h.deferredBySidecar, sidecarHash)
+		}
+	}
+}
+
+// hasDeferredPQTx reports whether txHash is currently buffered awaiting its
+// BEACON4 PQ sidecar.
+func (h *handler) hasDeferredPQTx(txHash common.Hash) bool {
+	h.deferredPQMu.Lock()
+	defer h.deferredPQMu.Unlock()
+
+	entry, ok := h.deferredPQTxs[txHash]
+	if !ok {
+		return false
+	}
+	if time.Since(entry.addedAt) > deferredPQTxTTL {
+		h.removeDeferredPQTxLocked(txHash, entry.sidecarHash)
+		return false
+	}
+	return true
+}
+
+// deferPQTx briefly holds a P2P-received V2 PQ envelope outer tx whose sidecar
+// has not finished arriving/verifying over BEACON4 yet. Entries are keyed by
+// tx hash (bounded per sidecar and globally) so a spoofed outer tx referencing
+// a victim's sidecarHash cannot overwrite the victim's transaction.
+// It returns true if this is the first active deferred tx for sidecarHash.
+func (h *handler) deferPQTx(sidecarHash common.Hash, tx *types.Transaction) bool {
+	if tx == nil || sidecarHash == (common.Hash{}) {
+		return false
+	}
+	txHash := tx.Hash()
+	h.deferredPQMu.Lock()
+	defer h.deferredPQMu.Unlock()
+
+	now := time.Now()
+	if h.deferredPQTxs == nil {
+		h.deferredPQTxs = make(map[common.Hash]deferredPQTx)
+		h.deferredBySidecar = make(map[common.Hash]map[common.Hash]struct{})
+	}
+	for k, v := range h.deferredPQTxs {
+		if now.Sub(v.addedAt) > deferredPQTxTTL {
+			h.removeDeferredPQTxLocked(k, v.sidecarHash)
+		}
+	}
+	if _, exists := h.deferredPQTxs[txHash]; exists {
+		return false
+	}
+	set := h.deferredBySidecar[sidecarHash]
+	if len(set) >= maxDeferredPerSidecar {
+		return false
+	}
+	if len(h.deferredPQTxs) >= maxDeferredPQTxs {
+		var (
+			oldestKey     common.Hash
+			oldestSidecar common.Hash
+			oldestTime    time.Time
+			first         = true
+		)
+		for k, v := range h.deferredPQTxs {
+			if first || v.addedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestSidecar = v.sidecarHash
+				oldestTime = v.addedAt
+				first = false
+			}
+		}
+		if !first {
+			h.removeDeferredPQTxLocked(oldestKey, oldestSidecar)
+		}
+	}
+	firstForSidecar := len(h.deferredBySidecar[sidecarHash]) == 0
+	if h.deferredBySidecar[sidecarHash] == nil {
+		h.deferredBySidecar[sidecarHash] = make(map[common.Hash]struct{})
+	}
+	h.deferredBySidecar[sidecarHash][txHash] = struct{}{}
+	h.deferredPQTxs[txHash] = deferredPQTx{tx: tx, sidecarHash: sidecarHash, addedAt: now}
+	return firstForSidecar
+}
+
+// popDeferredPQTxs removes and returns any non-expired deferred outer V2 PQ
+// transactions waiting on sidecar hashes so they can be re-submitted to txpool.
+func (h *handler) popDeferredPQTxs(hashes []common.Hash) []*types.Transaction {
+	if len(hashes) == 0 {
+		return nil
+	}
+	h.deferredPQMu.Lock()
+	defer h.deferredPQMu.Unlock()
+
+	if len(h.deferredPQTxs) == 0 {
+		return nil
+	}
+	now := time.Now()
+	var ready []*types.Transaction
+	for _, sidecarHash := range hashes {
+		set, ok := h.deferredBySidecar[sidecarHash]
+		if !ok {
+			continue
+		}
+		delete(h.deferredBySidecar, sidecarHash)
+		for txHash := range set {
+			entry, exists := h.deferredPQTxs[txHash]
+			if !exists {
+				continue
+			}
+			delete(h.deferredPQTxs, txHash)
+			if now.Sub(entry.addedAt) <= deferredPQTxTTL && entry.tx != nil {
+				ready = append(ready, entry.tx)
+			}
+		}
+	}
+	return ready
 }
 
 // RequestCachedPQSidecars requests missing PQ envelope sidecars from BEACON4+ peers.
