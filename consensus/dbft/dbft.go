@@ -37,7 +37,6 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/dbft/dbftutil"
 	"github.com/ethereum/go-ethereum/consensus/misc"
@@ -97,9 +96,6 @@ const (
 	// allowed for an unsealed consensus proposal before backups reject it and
 	// trigger a view change.
 	allowedFutureProposalTimeSeconds = uint64(2)
-	// commitWitnessCacheSize bounds the in-memory LRU cache of recent ExtraV3
-	// off-header Commit witnesses.
-	commitWitnessCacheSize = 64
 	// maxFutureConsensusBlocks caps how far ahead of current head a dBFT payload
 	// may be accepted into the future-message cache.
 	maxFutureConsensusBlocks = uint64(16)
@@ -225,8 +221,6 @@ type DBFT struct {
 	db      ethdb.Database // Backing chain database for persisting ExtraV3 commit witnesses
 	zkFiles *zkFiles       // ZK-DKG configuration parameters
 
-	commitWitnessOnce  sync.Once
-	commitWitnesses    *lru.Cache[common.Hash, []byte]
 	fetchCommitWitness func(hash common.Hash, verify func([]byte) bool) []byte
 
 	signer       common.Address      // Ethereum address of the signing key
@@ -366,10 +360,9 @@ func New(chainCfg *params.ChainConfig, db ethdb.Database) (*DBFT, error) {
 		cfg.antiMEVEnablingHeight = chainCfg.NeoXAMEVBlock.Int64()
 	}
 	c := &DBFT{
-		config:          cfg,
-		db:              db,
-		commitWitnesses: lru.NewCache[common.Hash, []byte](commitWitnessCacheSize),
-		signerConfig:    types.LatestSigner(chainCfg),
+		config:       cfg,
+		db:           db,
+		signerConfig: types.LatestSigner(chainCfg),
 
 		messages:        make(chan Payload, msgsChCap),
 		blobEvents:      make(chan []common.Hash, blobSubCap),
@@ -573,8 +566,8 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 	if isV3 {
 		// ExtraV3 keeps header.Extra immutable after Commit so BlockHash(H) is
 		// 100% deterministic across all validators regardless of Commit order.
-		// Attach the Commit witness off-header for tip verification; persist it
-		// only after PutBlock succeeds (or the canonical block is already present).
+		// Attach the Commit witness off-header so Engine API / BlockChain persists
+		// it atomically in the same DB batch as the block.
 		block = block.WithCommitWitness(witness)
 	}
 
@@ -597,9 +590,6 @@ func (c *DBFT) processBlockCb(b dbft.Block[common.Hash, *types.Transaction]) err
 		}
 	}
 
-	if isV3 {
-		c.SaveCommitWitness(block.Hash(), witness)
-	}
 	c.postBlock(block.Header(), state)
 	c.cleanupConfirmedPQSidecars(dbftBlock.pqSidecarHashes)
 	return nil
@@ -866,7 +856,7 @@ func (c *DBFT) newPrepareRequestCb(ts uint64, nonce uint64, txs []*types.Transac
 		if header.Number.Sign() > 0 {
 			parent := c.chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
 			if parent != nil && parent.Number.Sign() > 0 && dbftutil.IsExtraV3(parent.Extra) {
-				lastCommit = c.fetchParentCommitWitness(parent)
+				lastCommit = c.GetCommitWitness(header.ParentHash)
 				if len(lastCommit) == 0 {
 					log.Warn("Missing commit witness for ExtraV3 parent block when building PrepareRequest",
 						"height", header.Number.Uint64(),
@@ -2016,7 +2006,7 @@ func (c *DBFT) WithZKFiles(r1cs1, r1cs2, r1cs7, pk1, pk2, pk7 string) error {
 // or from consensus.
 func (c *DBFT) postBlock(h *types.Header, state *state.StateDB) {
 	num := h.Number.Uint64()
-	if c.lastIndex < num {
+	if c.lastIndex < num || (c.lastIndex == num && c.lastBlockHash != h.Hash()) {
 		c.lastTimestamp = h.Time
 		c.lastIndex = h.Number.Uint64()
 		c.lastBlockHash = h.Hash()
@@ -2467,60 +2457,23 @@ func (c *DBFT) verifySeal(chain consensus.ChainHeaderReader, header *types.Heade
 	return nil
 }
 
-func (c *DBFT) commitWitnessCache() *lru.Cache[common.Hash, []byte] {
-	c.commitWitnessOnce.Do(func() {
-		if c.commitWitnesses == nil {
-			c.commitWitnesses = lru.NewCache[common.Hash, []byte](commitWitnessCacheSize)
-		}
-	})
-	return c.commitWitnesses
-}
-
-// SaveCommitWitness caches an ExtraV3 block's off-header Commit witness in a
-// bounded LRU cache and persists it to the chain database so the node can embed
-// it as LastCommit in block H+1 even across restarts.
-func (c *DBFT) SaveCommitWitness(hash common.Hash, witness []byte) {
-	if len(witness) == 0 {
-		return
-	}
-	cp := slices.Clone(witness)
-	c.commitWitnessCache().Add(hash, cp)
-	if c.db != nil {
-		rawdb.WriteCommitWitness(c.db, hash, cp)
-	}
-}
-
-// GetCommitWitness returns the cached or persisted off-header ExtraV3 Commit witness
-// for hash, or nil if unavailable. Cold disk hits are returned directly without
-// writing back into the hot LRU cache so remote GetCommitWitness queries cannot
-// grow memory or evict recent tip witnesses.
+// GetCommitWitness returns the persisted off-header ExtraV3 Commit witness
+// for hash from the chain database, or nil if unavailable.
 func (c *DBFT) GetCommitWitness(hash common.Hash) []byte {
-	if w, ok := c.commitWitnessCache().Get(hash); ok && len(w) > 0 {
-		return slices.Clone(w)
+	if c.db == nil {
+		return nil
 	}
-	if c.db != nil {
-		if persisted := rawdb.ReadCommitWitness(c.db, hash); len(persisted) > 0 {
-			return persisted
-		}
-	}
-	return nil
+	return rawdb.ReadCommitWitness(c.db, hash)
 }
 
 // FetchCommitWitness returns the ExtraV3 CommitWitness for header from local
-// cache/DB, falling back to querying BEACON4 peers and verifying the returned
-// witness before persisting it.
+// DB, falling back to querying BEACON4 peers and verifying the returned witness
+// without writing to disk.
 func (c *DBFT) FetchCommitWitness(header *types.Header) []byte {
-	return c.fetchParentCommitWitness(header)
-}
-
-// fetchParentCommitWitness returns the ExtraV3 CommitWitness for parent from
-// local cache/DB, falling back to querying BEACON4 peers and verifying the
-// returned witness before persisting it.
-func (c *DBFT) fetchParentCommitWitness(parent *types.Header) []byte {
-	if parent == nil {
+	if header == nil {
 		return nil
 	}
-	hash := parent.Hash()
+	hash := header.Hash()
 	if w := c.GetCommitWitness(hash); len(w) > 0 {
 		return w
 	}
@@ -2528,10 +2481,9 @@ func (c *DBFT) fetchParentCommitWitness(parent *types.Header) []byte {
 		return nil
 	}
 	w := c.fetchCommitWitness(hash, func(candidate []byte) bool {
-		return c.VerifyCommitWitness(c.chain, parent, candidate) == nil
+		return c.VerifyCommitWitness(c.chain, header, candidate) == nil
 	})
-	if len(w) > 0 && c.VerifyCommitWitness(c.chain, parent, w) == nil {
-		c.SaveCommitWitness(hash, w)
+	if len(w) > 0 && c.VerifyCommitWitness(c.chain, header, w) == nil {
 		return w
 	}
 	return nil
@@ -2835,7 +2787,7 @@ func (c *DBFT) Start(chain ChainHeaderReader, inserter ChainInsertFn, fs FSWrite
 	// postBlock callback. We're sure that state of the latest block is available by this moment,
 	// miner guarantees that. We can't do it earlier because blocks chain may be out of sync compared to headers
 	// chain, ref. 3721f549.
-	if c.lastIndex == currHeader.Number.Uint64() {
+	if c.lastIndex == currHeader.Number.Uint64() && c.lastBlockHash == currHeader.Hash() {
 		err := c.initStaticPool(currHeader, nil)
 		if err != nil {
 			log.Crit("failed to initialize static pool",
@@ -2905,7 +2857,9 @@ func (c *DBFT) waitForNewSealingProposal(desiredHeight uint64, updateContext boo
 		if !c.syncing() {
 			c.lastProposalLock.RLock()
 			if c.lastProposal != nil && c.lastProposal.NumberU64() >= desiredHeight {
-				lastProposal = c.lastProposal
+				if parent := c.chain.GetHeaderByNumber(c.lastProposal.NumberU64() - 1); parent != nil && parent.Hash() == c.lastProposal.ParentHash() {
+					lastProposal = c.lastProposal
+				}
 			}
 			c.lastProposalLock.RUnlock()
 			if lastProposal != nil {
@@ -2940,28 +2894,39 @@ func (c *DBFT) waitForNewSealingProposal(desiredHeight uint64, updateContext boo
 		if parent == nil {
 			return fmt.Errorf("can't verify sealing task: failed to get parent from chain: expected %s, got %s", c.lastBlockHash, b.ParentHash())
 		}
-		// Parent hash is constant for ExtraV3 and for post-NeoXAMEV threshold-signed parents.
-		if dbftutil.IsExtraV3(parent.Extra) {
-			return fmt.Errorf("invalid sealing task: parent hash mismatch for ExtraV3 parent: expected %s, got %s", c.lastBlockHash, b.ParentHash())
-		}
-		if c.chain.Config().IsNeoXAMEV(new(big.Int).Sub(b.Number(), bigOne)) && dbftutil.Extra(parent.Extra).SignatureScheme() == dbftutil.ExtraV1ThresholdScheme {
-			return fmt.Errorf("invalid sealing task: parent hash mismatch with NeoXAMEV fork enabled and threshold signature scheme: expected %s, got %s", c.lastBlockHash, b.ParentHash())
-		}
-
 		actual, err := honestSealHash(parent)
 		if err != nil {
 			return fmt.Errorf("invalid sealing task: failed to calculate Parent honest seal hash: %w", err)
 		}
-		if !bytes.Equal(c.lastBlockSealHash, actual) {
-			return fmt.Errorf("invalid sealing task: invalid Parent honest seal hash: expected %s, got %s", hex.EncodeToString(c.lastBlockSealHash), hex.EncodeToString(actual))
+		if canonical := c.chain.GetHeaderByNumber(c.lastIndex); canonical != nil && canonical.Hash() == b.ParentHash() && !bytes.Equal(c.lastBlockSealHash, actual) {
+			// Canonical head at c.lastIndex was replaced by a reorg while waiting
+			// for the sealing proposal (e.g. an ExtraV3 tip reorg after unclean
+			// shutdown). Refresh cached block state, staticPool and DKG snapshot
+			// from the new canonical parent instead of failing with log.Crit.
+			log.Warn("Canonical chain reorged at current height, updating cached dBFT last block",
+				"number", c.lastIndex,
+				"old hash", c.lastBlockHash,
+				"new hash", b.ParentHash())
+			c.postBlock(parent, nil)
+		} else {
+			// Parent hash is constant for ExtraV3 and for post-NeoXAMEV threshold-signed parents.
+			if dbftutil.IsExtraV3(parent.Extra) {
+				return fmt.Errorf("invalid sealing task: parent hash mismatch for ExtraV3 parent: expected %s, got %s", c.lastBlockHash, b.ParentHash())
+			}
+			if c.chain.Config().IsNeoXAMEV(new(big.Int).Sub(b.Number(), bigOne)) && dbftutil.Extra(parent.Extra).SignatureScheme() == dbftutil.ExtraV1ThresholdScheme {
+				return fmt.Errorf("invalid sealing task: parent hash mismatch with NeoXAMEV fork enabled and threshold signature scheme: expected %s, got %s", c.lastBlockHash, b.ParentHash())
+			}
+			if !bytes.Equal(c.lastBlockSealHash, actual) {
+				return fmt.Errorf("invalid sealing task: invalid Parent honest seal hash: expected %s, got %s", hex.EncodeToString(c.lastBlockSealHash), hex.EncodeToString(actual))
+			}
+			log.Info("Update cached dBFT last block information",
+				"number", c.lastIndex,
+				"old hash", c.lastBlockHash,
+				"new hash", b.ParentHash(),
+				"seal hash", hex.EncodeToString(c.lastBlockSealHash))
+			c.lastBlockHash = b.ParentHash()
+			c.lastBlockExtra = parent.Extra
 		}
-		log.Info("Update cached dBFT last block information",
-			"number", c.lastIndex,
-			"old hash", c.lastBlockHash,
-			"new hash", b.ParentHash(),
-			"seal hash", hex.EncodeToString(c.lastBlockSealHash))
-		c.lastBlockHash = b.ParentHash()
-		c.lastBlockExtra = parent.Extra
 	}
 
 	c.sealingProposal = lastProposal.Header()
@@ -3303,8 +3268,15 @@ func (c *DBFT) handleChainBlock(h *types.Header, checkForSync bool) {
 		return
 	}
 
+	reorgAtHead := h.Number.Uint64() == c.lastIndex && h.Hash() != c.lastBlockHash
+	if reorgAtHead {
+		if actual, err := honestSealHash(h); err != nil || bytes.Equal(c.lastBlockSealHash, actual) {
+			reorgAtHead = false
+		}
+	}
+
 	// We can get our own block here, so check for index.
-	if uint32(h.Number.Uint64()) >= c.dbft.BlockIndex {
+	if uint32(h.Number.Uint64()) >= c.dbft.BlockIndex || reorgAtHead {
 		log.Info("New block in the chain",
 			"dbft index", c.dbft.BlockIndex,
 			"chain index", c.chain.CurrentBlock().Number.Uint64(),
@@ -3314,6 +3286,13 @@ func (c *DBFT) handleChainBlock(h *types.Header, checkForSync bool) {
 			"coinbase", h.Coinbase,
 			"mix digest", h.MixDigest.String())
 		c.postBlock(h, nil)
+		if reorgAtHead {
+			c.lastProposalLock.Lock()
+			if c.lastProposal != nil && c.lastProposal.ParentHash() != h.Hash() {
+				c.lastProposal = nil
+			}
+			c.lastProposalLock.Unlock()
+		}
 
 		err := c.waitForNewSealingProposal(c.lastIndex+1, false)
 		if err != nil {

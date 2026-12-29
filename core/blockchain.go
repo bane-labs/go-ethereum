@@ -1653,6 +1653,9 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 			rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), tdSum)
 			rawdb.WriteCanonicalHash(batch, block.Hash(), block.NumberU64())
 			rawdb.WriteBlock(batch, block)
+			if w := block.CommitWitness(); len(w) > 0 {
+				rawdb.WriteCommitWitness(batch, block.Hash(), w)
+			}
 			rawdb.WriteRawReceipts(batch, block.Hash(), block.NumberU64(), receiptChain[i])
 
 			// Write everything belongs to the blocks into the database. So that
@@ -1725,6 +1728,9 @@ func (bc *BlockChain) writeBlockWithoutState(block *types.Block, td *big.Int) (e
 	batch := bc.db.NewBatch()
 	rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), td)
 	rawdb.WriteBlock(batch, block)
+	if w := block.CommitWitness(); len(w) > 0 {
+		rawdb.WriteCommitWitness(batch, block.Hash(), w)
+	}
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to write block into disk", "err", err)
 	}
@@ -1780,6 +1786,9 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		start := time.Now()
 		rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), externTd)
 		rawdb.WriteBlock(batch, block)
+		if w := block.CommitWitness(); len(w) > 0 {
+			rawdb.WriteCommitWitness(batch, block.Hash(), w)
+		}
 		rawdb.WriteReceipts(batch, block.Hash(), block.NumberU64(), receipts)
 		rawdb.WritePreimages(batch, preimages)
 		if err := batch.Write(); err != nil {

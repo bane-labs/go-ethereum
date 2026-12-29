@@ -112,14 +112,17 @@ type ExecutableData struct {
 	ExcessBlobGas   *uint64             `json:"excessBlobGas"`
 	BlockAccessList []byte              `json:"blockAccessList,omitempty"`
 	SlotNumber      *uint64             `json:"slotNumber,omitempty"`
+	CommitWitness   []byte              `json:"commitWitness,omitempty"`
 }
 
 // JSON type overrides for executableData.
 type executableDataMarshaling struct {
+	Difficulty      hexutil.Uint64
 	Number          hexutil.Uint64
 	GasLimit        hexutil.Uint64
 	GasUsed         hexutil.Uint64
 	Timestamp       hexutil.Uint64
+	Nonce           hexutil.Uint64
 	BaseFeePerGas   *hexutil.Big
 	ExtraData       hexutil.Bytes
 	LogsBloom       hexutil.Bytes
@@ -128,6 +131,7 @@ type executableDataMarshaling struct {
 	ExcessBlobGas   *hexutil.Uint64
 	SlotNumber      *hexutil.Uint64
 	BlockAccessList hexutil.Bytes
+	CommitWitness   hexutil.Bytes
 }
 
 // StatelessPayloadStatusV1 is the result of a stateless payload execution.
@@ -469,7 +473,11 @@ func executableDataToBlock(data ExecutableData, txs []*types.Transaction, versio
 	// ExecutableData before withdrawals are enabled by marshaling Withdrawals
 	// as the json null value.
 	body := types.Body{Transactions: txs, Uncles: nil, Withdrawals: data.Withdrawals}
-	return types.NewBlockFromBody(header, body, trie.NewStackTrie(nil)), nil
+	block := types.NewBlockFromBody(header, body, trie.NewStackTrie(nil))
+	if len(data.CommitWitness) > 0 {
+		block = block.WithCommitWitness(data.CommitWitness)
+	}
+	return block, nil
 }
 
 // attachAccessList decodes the block access list carried by the executable data
@@ -521,6 +529,9 @@ func BlockToExecutableData(block *types.Block, fees *big.Int, sidecars []*types.
 		if err := rlp.Encode(&buf, al); err == nil {
 			data.BlockAccessList = buf.Bytes()
 		}
+	}
+	if w := block.CommitWitness(); len(w) > 0 {
+		data.CommitWitness = w
 	}
 
 	// Add blobs.

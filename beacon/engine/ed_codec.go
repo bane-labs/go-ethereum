@@ -38,6 +38,7 @@ func (e ExecutableData) MarshalJSON() ([]byte, error) {
 		ExcessBlobGas   *hexutil.Uint64     `json:"excessBlobGas"`
 		BlockAccessList hexutil.Bytes       `json:"blockAccessList,omitempty"`
 		SlotNumber      *hexutil.Uint64     `json:"slotNumber,omitempty"`
+		CommitWitness   hexutil.Bytes       `json:"commitWitness,omitempty"`
 	}
 	var enc ExecutableData
 	enc.ParentHash = e.ParentHash
@@ -66,6 +67,7 @@ func (e ExecutableData) MarshalJSON() ([]byte, error) {
 	enc.ExcessBlobGas = (*hexutil.Uint64)(e.ExcessBlobGas)
 	enc.BlockAccessList = e.BlockAccessList
 	enc.SlotNumber = (*hexutil.Uint64)(e.SlotNumber)
+	enc.CommitWitness = e.CommitWitness
 	return json.Marshal(&enc)
 }
 
@@ -93,6 +95,7 @@ func (e *ExecutableData) UnmarshalJSON(input []byte) error {
 		ExcessBlobGas   *hexutil.Uint64     `json:"excessBlobGas"`
 		BlockAccessList *hexutil.Bytes      `json:"blockAccessList,omitempty"`
 		SlotNumber      *hexutil.Uint64     `json:"slotNumber,omitempty"`
+		CommitWitness   *hexutil.Bytes      `json:"commitWitness,omitempty"`
 	}
 	var dec ExecutableData
 	if err := json.Unmarshal(input, &dec); err != nil {
@@ -142,12 +145,12 @@ func (e *ExecutableData) UnmarshalJSON(input []byte) error {
 		return errors.New("missing required field 'timestamp' for ExecutableData")
 	}
 	e.Timestamp = uint64(*dec.Timestamp)
-	if dec.ExtraData == nil {
-		return errors.New("missing required field 'extraData' for ExecutableData")
-	}
-	e.Nonce = uint64(*dec.Nonce)
 	if dec.Nonce == nil {
 		return errors.New("missing required field 'nonce' for ExecutableData")
+	}
+	e.Nonce = uint64(*dec.Nonce)
+	if dec.ExtraData == nil {
+		return errors.New("missing required field 'extraData' for ExecutableData")
 	}
 	e.ExtraData = *dec.ExtraData
 	if dec.BaseFeePerGas == nil {
@@ -179,6 +182,9 @@ func (e *ExecutableData) UnmarshalJSON(input []byte) error {
 	}
 	if dec.SlotNumber != nil {
 		e.SlotNumber = (*uint64)(dec.SlotNumber)
+	}
+	if dec.CommitWitness != nil {
+		e.CommitWitness = *dec.CommitWitness
 	}
 	return nil
 }

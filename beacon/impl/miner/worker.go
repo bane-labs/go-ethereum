@@ -402,9 +402,18 @@ func (w *worker) feedback(block *types.Block, reorgCheck bool) error {
 
 	// Return if the block is already on the canonical chain. Checking only HasBlock
 	// would skip sendForkChoice if a previous attempt wrote the block non-canonically
-	// via newPayload but failed before updating the canonical head.
+	// via newPayload but failed before updating the canonical head. If the caller
+	// carries a verified CommitWitness that is missing locally, still forward
+	// newPayload once to persist it before returning.
+	alreadyCanonical := false
 	if h := w.chain.GetHeaderByNumber(block.NumberU64()); h != nil && h.Hash() == block.Hash() {
-		return nil
+		if len(block.CommitWitness()) == 0 {
+			return nil
+		}
+		if eng, ok := w.engine.(interface{ GetCommitWitness(common.Hash) []byte }); !ok || len(eng.GetCommitWitness(block.Hash())) > 0 {
+			return nil
+		}
+		alreadyCanonical = true
 	}
 
 	// Transform from block to execution payload.
@@ -420,6 +429,9 @@ func (w *worker) feedback(block *types.Block, reorgCheck bool) error {
 			return fmt.Errorf("block rejected by EL, err: %v", *status.ValidationError)
 		}
 		return errors.New("block rejected by EL")
+	}
+	if alreadyCanonical {
+		return nil
 	}
 
 	// Set head based on reorg check. But if the block is not inserted to EL database,
