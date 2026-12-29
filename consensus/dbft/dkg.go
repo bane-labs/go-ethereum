@@ -20,6 +20,7 @@ import (
 	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/systemcontracts"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -27,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto/ecies"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/rpc"
 	"golang.org/x/exp/slices"
 )
 
@@ -1163,7 +1165,16 @@ func readFromContract(res interface{}, backend ethapi.Backend, contract common.A
 	ctx, cancel := context.WithCancel(context.Background())
 	// Cancel when we are finished consuming integers.
 	defer cancel()
-	result, err := ethapi.DoCallAtState(ctx, backend, txArgs, state, header, nil, nil, 0, math.MaxUint64)
+	var result *core.ExecutionResult
+	if state != nil {
+		result, err = ethapi.DoCallAtState(ctx, backend, txArgs, state, header, nil, nil, 0, math.MaxUint64)
+	} else {
+		blockNrOrHash := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+		if header != nil {
+			blockNrOrHash = rpc.BlockNumberOrHashWithHash(header.Hash(), false)
+		}
+		result, err = ethapi.DoCall(ctx, backend, txArgs, blockNrOrHash, nil, nil, 0, math.MaxUint64)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to call at state '%s': %v", method, err)
 	}

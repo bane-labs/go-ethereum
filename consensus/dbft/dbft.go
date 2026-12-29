@@ -1171,17 +1171,25 @@ func (c *DBFT) processMissingTransactions(req *prepareRequest) {
 		if c.dkgSnapshot != nil && c.dkgSnapshot.Round > 0 {
 			pqRound = uint32(c.dkgSnapshot.Round - 1)
 		}
-		var parentHeader *types.Header
+		var (
+			parentHeader *types.Header
+			parentState  *state.StateDB
+		)
 		if req.SealingProposal.Number != nil && req.SealingProposal.Number.Sign() > 0 {
 			parentNum := req.SealingProposal.Number.Uint64() - 1
 			parentHeader = c.chain.GetHeader(req.SealingProposal.ParentHash, parentNum)
-			if parentHeader != nil && c.backend != nil {
-				if onChainRound, err := getRoundNumber(c.backend, nil, parentHeader); err == nil {
-					pqRound = uint32(onChainRound)
+			if parentHeader != nil {
+				if st, err := c.chain.StateAt(parentHeader.Root, parentHeader.Number, parentHeader.Time); err == nil {
+					parentState = st
+				}
+				if c.backend != nil {
+					if onChainRound, err := getRoundNumber(c.backend, parentState, parentHeader); err == nil {
+						pqRound = uint32(onChainRound)
+					}
 				}
 			}
 		}
-		pqCommitteeReady = pqRound > 0 && c.getPQCommittee(pqRound, nil, parentHeader) != nil
+		pqCommitteeReady = pqRound > 0 && c.getPQCommittee(pqRound, parentState, parentHeader) != nil
 	}
 	for i, tx := range req.Txs {
 		if isPQ && c.pendingCache != nil {
@@ -1779,15 +1787,23 @@ func (c *DBFT) newPreBlockFromContext(sealingProposal *types.Header) *PreBlock {
 		round = uint32(c.dkgSnapshot.Round - 1)
 	}
 	isPQ := c.chain != nil && c.chain.Config().IsNeoXPQAMEV(h.Number)
-	var parentHeader *types.Header
+	var (
+		parentHeader *types.Header
+		parentState  *state.StateDB
+	)
 	if isPQ {
 		parentNum := h.Number.Uint64() - 1
 		parentHeader = c.chain.GetHeader(h.ParentHash, parentNum)
-		if parentHeader != nil && c.backend != nil {
-			if onChainRound, err := getRoundNumber(c.backend, nil, parentHeader); err == nil {
-				round = uint32(onChainRound)
-				if c.dkgSnapshot != nil && c.dkgSnapshot.Round != onChainRound+1 {
-					c.dkgSnapshot.Round = onChainRound + 1
+		if parentHeader != nil {
+			if st, err := c.chain.StateAt(parentHeader.Root, parentHeader.Number, parentHeader.Time); err == nil {
+				parentState = st
+			}
+			if c.backend != nil {
+				if onChainRound, err := getRoundNumber(c.backend, parentState, parentHeader); err == nil {
+					round = uint32(onChainRound)
+					if c.dkgSnapshot != nil && c.dkgSnapshot.Round != onChainRound+1 {
+						c.dkgSnapshot.Round = onChainRound + 1
+					}
 				}
 			}
 		}
@@ -1805,7 +1821,7 @@ func (c *DBFT) newPreBlockFromContext(sealingProposal *types.Header) *PreBlock {
 		res.txSigner = types.MakeSigner(c.chain.Config(), h.Number, h.Time)
 		parentNum := h.Number.Uint64() - 1
 		if round > 0 {
-			res.pqCommitteeCurr = c.getPQCommittee(round, nil, parentHeader)
+			res.pqCommitteeCurr = c.getPQCommittee(round, parentState, parentHeader)
 		}
 		if c.backend != nil {
 			res.pqNodeIDByAddr = make(map[common.Address]int, len(ctx.Validators))
