@@ -379,8 +379,10 @@ func (w *worker) feedback(block *types.Block, reorgCheck bool) error {
 	w.forkMu.Lock()
 	defer w.forkMu.Unlock()
 
-	// Return if the block is already present in the chain.
-	if w.chain.HasBlock(block.Hash(), block.NumberU64()) {
+	// Return if the block is already on the canonical chain. Checking only HasBlock
+	// would skip sendForkChoice if a previous attempt wrote the block non-canonically
+	// via newPayload but failed before updating the canonical head.
+	if h := w.chain.GetHeaderByNumber(block.NumberU64()); h != nil && h.Hash() == block.Hash() {
 		return nil
 	}
 
@@ -402,6 +404,11 @@ func (w *worker) feedback(block *types.Block, reorgCheck bool) error {
 	// Set head based on reorg check. But if the block is not inserted to EL database,
 	// we pass this check. It's possible that the EL needs a force signal to start.
 	if reorgCheck && status.Status == engine.VALID {
+		// newPayload may defer block & TD writes to a background goroutine; wait
+		// for persistence to finish before ForkChoice.ReorgNeeded queries GetTd.
+		if err := w.chain.WaitBlockWrite(w.ctx, block.Hash()); err != nil {
+			return err
+		}
 		reorg, err := w.forker.ReorgNeeded(w.chain.CurrentHeader(), block.Header())
 		if err != nil {
 			return err
