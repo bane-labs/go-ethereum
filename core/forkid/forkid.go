@@ -237,6 +237,14 @@ func checksumToBytes(hash uint32) [4]byte {
 	return blob
 }
 
+// excludedForkFields lists ChainConfig fields intentionally excluded from
+// EIP-2124 ForkID calculation. Once a network activates timestamp-based forks
+// (e.g. CancunTime), newly added block-based forks cannot enter ForkID without
+// splitting existing nodes. Add any future NeoX block-based upgrade fields here.
+var excludedForkFields = map[string]struct{}{
+	"NeoXPQAMEVBlock": {},
+}
+
 // gatherForks gathers all the known forks and creates two sorted lists out of
 // them, one for the block number based forks and the second for the timestamps.
 func gatherForks(config *params.ChainConfig, genesis uint64) ([]uint64, []uint64) {
@@ -250,6 +258,9 @@ func gatherForks(config *params.ChainConfig, genesis uint64) ([]uint64, []uint64
 	for i := 0; i < kind.NumField(); i++ {
 		// Fetch the next field and skip non-fork rules
 		field := kind.Field(i)
+		if _, ok := excludedForkFields[field.Name]; ok {
+			continue
+		}
 		time := strings.HasSuffix(field.Name, "Time")
 		if !time && !strings.HasSuffix(field.Name, "Block") {
 			continue
