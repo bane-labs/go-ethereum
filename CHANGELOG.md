@@ -2,6 +2,87 @@
 
 This document outlines major changes between releases.
 
+## 0.7.1 "Vibration" (31 Dec 2026)
+
+This version updates the base Geth to v1.17.12, introduces post-quantum
+Anti-MEV (`NeoXPQAMEV`) with `ExtraV3` headers and `BEACON/4`, removes legacy
+pre-extension `PrepareRequest` support, and delivers extensive consensus layer
+and Anti-MEV hardening.
+
+Follow the instructions below to upgrade your node from v0.7.0 to v0.7.1:
+
+1. Download new binary file from the release page.
+2. Gracefully stop the node.
+3. Replace the old binary with the new binary.
+4. For consensus nodes only (execute in a safe environment): generate the
+   standalone post-quantum ML-KEM-768 anti-MEV keystore (stored by default at
+   `<DATADIR>/pq-antimev-keystore`, independent of the legacy BLS keystore):
+   ```
+   ./geth --datadir ./node-datadir antimev pq-init
+   ```
+   You will be prompted for a password (or pass `--antimev.pqpassword` for
+   non-interactive use, and optionally `--antimev.pqkeystore` for a custom
+   path). Back up the keystore file and remember the password. You can inspect
+   the generated ML-KEM-768 public key and hash anytime via:
+   ```
+   ./geth --datadir ./node-datadir antimev pq-status
+   ```
+5. For consensus nodes only: adjust your node's runner script to unlock the
+   post-quantum anti-MEV keystore using `--antimev.pqpassword ./pq-password.txt`
+   (and `--antimev.pqkeystore <path>` if stored outside the default path):
+   * Keep the legacy BLS `antimev-keystore` and `--antimev.password` flag until
+     after `NeoXPQAMEV` activates; the node needs both during the transition
+     period.
+   * Once `NeoXPQAMEVBlock` is scheduled and `KeyManagement` is upgraded to
+     `KeyManagementV2`, the node will automatically submit `registerPQKemKey`
+     on-chain using its validator signer account (ensure the validator account
+     is funded with GAS).
+   * After `NeoXPQAMEV` activates, the legacy BLS `antimev-keystore`,
+     `--antimev.password`, and `--dkg.*` flags are no longer required.
+6. Start the node.
+
+New features:
+ * Add post-quantum Anti-MEV (`NeoXPQAMEV`) powered by ML-KEM-768 MPCitH-VE,
+   including V2 encrypted envelopes, standalone `PQKeyStore`, `PQSidecarPool`,
+   `KeyManagementV2` / `GovReward` contract support, and `BEACON/4` sidecar
+   propagation (#710, #714, #715, #719, #721, #723)
+ * Add deterministic `ExtraV3` block headers (`LastCommit` and off-header
+   commit witness persistence/sync) to eliminate ECDSA-induced reorgs after
+   `NeoXPQAMEV` (#710, #715, #719)
+ * Allow `CommitteeMultiSig` to replace a `standByValidator` 1-to-1 (#710)
+ * Add dBFT protocol status and node info reporting (#691)
+
+Behaviour changes:
+ * Base Geth source code is updated to v1.17.12 (#681, #702)
+ * Remove `NeoXPrepareRequestExtensionBlock`, `BEACON/2`, and legacy
+   pre-extension `PrepareRequest` support, and add `BEACON/4` (#698)
+ * Enforce strictly increasing block timestamps from Amsterdam (#703)
+ * Bound future timestamps in proposals and header verification (#708)
+
+Improvements:
+ * Verify pending chains before promoting `trustedHead` and enforce monotonic
+   Extra versions in beacon light sync (#704, #710, #715)
+ * Harden dBFT payload bounds, recovery messages, `Start`/`Close` lifecycle,
+   and BLS DKG state machine (#714)
+ * Write anti-MEV keystores atomically and prevent accidental overwrite on
+   `antimev init` (#715)
+ * Guard `GovReward` fallback calldata length and patch PrivNet UUPS
+   implementation bytecode (#715)
+
+Bugs fixed:
+ * Fix a panic in eth handler unit tests (#692)
+ * Fix nil pointer panic in txpool transaction filtering (#696)
+ * Fix bugs, potential panics, data races, and deadlocks across dBFT, DKG,
+   beacon fetcher, miner, and synchronizer (#700, #704, #714)
+ * Fix TPKE ciphertext commitment verification, blob tx preservation, and
+   final tx index tracking in `processPreBlockCb` (#704)
+ * Fix consensus deadlock on `PutBlock` failure, validator difficulty
+   assignment in `Prepare`, and decrypted tx `BaseFee` validation (#714)
+ * Retry sealing when local clock lags head timestamp and wait for deferred
+   block writes before forkchoice reorg checks in beacon miner (#719)
+ * Fix `BeaconExtend` marking covered pending chains as connected and
+   propagate completion callback errors (#720)
+
 ## 0.7.0 "Undulation" (25 Nov 2026)
 
 This version introduces the support for Geth v1.17.10, and the dBFT
