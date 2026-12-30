@@ -422,18 +422,18 @@ func (s *Synchronizer) BeaconExtend(verifiedHeaders []*types.Header, finalized *
 		// for their parent), so s.latestHead is uncertified until its child arrives.
 		// Dispatch only the certified s.trustedHead to ForceBlock for ExtraV3.
 		if dbftutil.IsExtraV3(s.latestHead.Extra()) {
-			s.complete(s.trustedHeadWithWitness())
+			err = s.complete(s.trustedHeadWithWitness())
 		} else {
 			// Here we send the latest head, so that the EL can sync to the latest height instead of n-1.
 			// But when updating, we only send the finalized head, because there're new blocks
 			// and we need to prevent reorg signals. The current EL will restart sync if there's a reorg.
 			// TODO: Use the latest head in all of the signals, and let the EL handle reorgs when it's supported.
-			s.complete(s.latestHead)
+			err = s.complete(s.latestHead)
 		}
 	}
 	// The light sync using this callback should stop depends on the connected result,
 	// but should wait for the close signal to close, so that can be restarted when necessary.
-	return connected, nil
+	return connected, err
 }
 
 // trustedHeadWithWitness returns s.trustedHead with its verified ExtraV3
