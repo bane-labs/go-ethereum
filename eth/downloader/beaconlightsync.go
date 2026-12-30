@@ -752,7 +752,9 @@ func (b *beaconLightSyncer) hasNonExhaustedPeers() bool {
 
 func (b *beaconLightSyncer) flushPendingExtend() {
 	if b.lastFinalized != nil && b.lastLatest != nil {
-		_, _ = b.extend([]*types.Header{b.lastFinalized.Header()}, b.lastFinalized, b.lastLatest, true)
+		if _, err := b.extend([]*types.Header{b.lastFinalized.Header()}, b.lastFinalized, b.lastLatest, true); err != nil {
+			log.Warn("Failed to flush beacon sync head", "head", b.lastLatest.NumberU64(), "err", err)
+		}
 	}
 }
 
@@ -836,6 +838,7 @@ func (b *beaconLightSyncer) processResponse(res *beaconLightResponse) (syncActio
 		// Try to extend the chain trusted to pending headers from the network
 		linked, err := b.extend(nextResp.headers, nextResp.finalizedBlock, nextResp.latestBlock, complete)
 		if err != nil {
+			log.Warn("Failed to extend beacon sync", "head", nextResp.latestBlock.NumberU64(), "err", err)
 			// Wait for a new start signal to recover
 			return syncComplete, nil
 		}
