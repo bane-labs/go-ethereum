@@ -399,14 +399,16 @@ func (s *Synchronizer) BeaconExtend(verifiedHeaders []*types.Header, finalized *
 			if choice.finalized.NumberU64() > finalized.NumberU64() {
 				finalized = choice.finalized
 				latest = choice.latest
+				connected = true
 			}
 			delete(s.pendingChains, h)
-			connected = true
 		} else if h == latest.Hash() {
 			finalized = latest
 			latest = choice.latest
 			delete(s.pendingChains, h)
 			connected = true
+		} else {
+			delete(s.pendingChains, h)
 		}
 	}
 	s.trustedHead = finalized
