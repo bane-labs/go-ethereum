@@ -51,6 +51,13 @@ const (
 	// maxPQSidecarsServe is the maximum number of cached PQ sidecars to serve or
 	// request in a single BEACON4 message.
 	maxPQSidecarsServe = 16
+
+	// pqFetchInFlightTTL bounds how long a PQ sidecar hash is considered in-flight
+	// across peers to deduplicate concurrent announcement fetches.
+	pqFetchInFlightTTL = 5 * time.Second
+
+	// maxPQFetchInFlight caps the cross-peer in-flight PQ sidecar fetch table.
+	maxPQFetchInFlight = 4096
 )
 
 // beaconHandler implements the eth.Backend interface to handle the various network
@@ -525,6 +532,44 @@ func (h *beaconHandler) handlePendingBlobs(peer *beacon.Peer, packet *beacon.Pen
 	return nil
 }
 
+func (h *beaconHandler) claimPQSidecarFetch(hash common.Hash) bool {
+	now := time.Now()
+	h.pqFetchMu.Lock()
+	defer h.pqFetchMu.Unlock()
+	if h.pqFetching == nil {
+		h.pqFetching = make(map[common.Hash]time.Time)
+	}
+	if deadline, ok := h.pqFetching[hash]; ok {
+		if now.Before(deadline) {
+			return false
+		}
+		delete(h.pqFetching, hash)
+	}
+	if len(h.pqFetching) >= maxPQFetchInFlight {
+		for k, deadline := range h.pqFetching {
+			if !now.Before(deadline) {
+				delete(h.pqFetching, k)
+			}
+		}
+		if len(h.pqFetching) >= maxPQFetchInFlight {
+			return false
+		}
+	}
+	h.pqFetching[hash] = now.Add(pqFetchInFlightTTL)
+	return true
+}
+
+func (h *beaconHandler) releasePQSidecarFetches(hashes []common.Hash) {
+	if len(hashes) == 0 {
+		return
+	}
+	h.pqFetchMu.Lock()
+	defer h.pqFetchMu.Unlock()
+	for _, hash := range hashes {
+		delete(h.pqFetching, hash)
+	}
+}
+
 func (h *beaconHandler) handleNewPQSidecarHashes(peer *beacon.Peer, packet *beacon.NewPQSidecarHashesPacket) error {
 	if h.beacon == nil || len(*packet) == 0 {
 		return nil
@@ -539,14 +584,18 @@ func (h *beaconHandler) handleNewPQSidecarHashes(peer *beacon.Peer, packet *beac
 			continue
 		}
 		seen[hash] = struct{}{}
-		if !h.beacon.HasPQSidecar(hash) {
+		if !h.beacon.HasPQSidecar(hash) && h.claimPQSidecarFetch(hash) {
 			missing = append(missing, hash)
 		}
 	}
 	if len(missing) == 0 {
 		return nil
 	}
-	return peer.RequestPendingPQSidecars(missing)
+	if err := peer.RequestPendingPQSidecars(missing); err != nil {
+		h.releasePQSidecarFetches(missing)
+		return err
+	}
+	return nil
 }
 
 func (h *beaconHandler) handleGetPendingPQSidecarsPacket(peer *beacon.Peer, packet *beacon.GetPendingPQSidecarsPacket) error {
@@ -590,6 +639,14 @@ func (h *beaconHandler) handlePendingPQSidecars(peer *beacon.Peer, packet *beaco
 	if len(packet.PendingPQSidecarsResponse) > maxPQSidecarsServe {
 		return fmt.Errorf("too many pending PQ sidecars in response: %d > %d", len(packet.PendingPQSidecarsResponse), maxPQSidecarsServe)
 	}
+	receivedHashes := make([]common.Hash, 0, len(packet.PendingPQSidecarsResponse))
+	for _, sc := range packet.PendingPQSidecarsResponse {
+		if sc != nil {
+			receivedHashes = append(receivedHashes, sc.Hash())
+		}
+	}
+	defer h.releasePQSidecarFetches(receivedHashes)
+
 	verified := make([]*antimev.PQSidecarEntry, 0, len(packet.PendingPQSidecarsResponse))
 	for _, sc := range packet.PendingPQSidecarsResponse {
 		if sc == nil {

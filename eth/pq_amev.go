@@ -2,6 +2,7 @@ package eth
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -13,8 +14,10 @@ import (
 	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/core/systemcontracts"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/pqtpke"
 	beaconproto "github.com/ethereum/go-ethereum/eth/protocols/beacon"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
@@ -22,8 +25,9 @@ import (
 )
 
 const (
-	pqVerifyFailCooldown = 10 * time.Second
-	pqFailMapMaxEntries  = 4096
+	pqVerifyFailCooldown  = 10 * time.Second
+	pqFailMapMaxEntries   = 4096
+	pqBadSidecarCacheSize = 4096
 )
 
 var (
@@ -383,9 +387,36 @@ func (eth *Ethereum) hasValidPQSidecarForTx(tx *types.Transaction, from common.A
 	return nil
 }
 
+func pqSidecarBadKey(epoch uint32, envHash common.Hash, envCtx pqtpke.EnvelopeContext) common.Hash {
+	ctxBytes := envCtx.Bytes()
+	var buf [4 + common.HashLength + len(ctxBytes)]byte
+	binary.BigEndian.PutUint32(buf[:4], epoch)
+	copy(buf[4:4+common.HashLength], envHash[:])
+	copy(buf[4+common.HashLength:], ctxBytes[:])
+	return crypto.Keccak256Hash(buf[:])
+}
+
+func (b *EthAPIBackend) badPQSidecarCache() *lru.Cache[common.Hash, struct{}] {
+	b.pqBadCacheOnce.Do(func() {
+		b.pqBadCache = lru.NewCache[common.Hash, struct{}](pqBadSidecarCacheSize)
+	})
+	return b.pqBadCache
+}
+
+func (b *EthAPIBackend) isBadPQSidecar(key common.Hash) bool {
+	return b.badPQSidecarCache().Contains(key)
+}
+
+func (b *EthAPIBackend) markBadPQSidecar(key common.Hash) {
+	b.badPQSidecarCache().Add(key, struct{}{})
+}
+
 // verifyInboundPQSidecar verifies a PQSidecar received over the BEACON4 P2P
-// protocol using the same pre-authentication, policy, epoch, and quota rules as
-// RPC upload before verifying its MPCitH-VE + Rain-8 proof.
+// protocol using the same pre-authentication, policy, epoch, atomic account
+// quota, and global verification concurrency limits as RPC upload before
+// verifying its MPCitH-VE + Rain-8 proof. Invalid cryptographic payloads are
+// cached by (epoch, envHash, context) rather than sender so a malicious peer
+// mutating pkt.Context cannot grief an honest sender into cooldown.
 func (eth *Ethereum) verifyInboundPQSidecar(pkt *beaconproto.PendingPQSidecar) (*antimev.PQSidecarEntry, error) {
 	if pkt == nil || len(pkt.Raw) == 0 || len(pkt.Raw) > antimev.MaxPQSidecarSize {
 		return nil, fmt.Errorf("%w: %w", errPQPeerMisbehavior, antimev.ErrPQSidecarTooLarge)
@@ -400,21 +431,44 @@ func (eth *Ethereum) verifyInboundPQSidecar(pkt *beaconproto.PendingPQSidecar) (
 	if eth.APIBackend == nil {
 		return nil, errPQCommitteeNotReady
 	}
+	pktHash := pkt.Hash()
+	badKey := pqSidecarBadKey(pkt.Epoch, pktHash, envCtx)
+	if eth.APIBackend.isBadPQSidecar(badKey) {
+		return nil, fmt.Errorf("%w: %w", errPQPeerMisbehavior, antimev.ErrInvalidPQEnvelope)
+	}
 	if _, err := eth.APIBackend.precheckPQSidecar(pkt.Raw, envCtx, pkt.AuthSig); err != nil {
 		return nil, err
 	}
+	sender := common.BytesToAddress(envCtx.Sender[:])
+	// Atomically reserve an in-flight per-account slot to close concurrent quota TOCTOU.
+	releaseAcct, ok := eth.beacon.ReservePQSidecarAccount(sender)
+	if !ok {
+		return nil, antimev.ErrPQSidecarAccountQuotaExceeded
+	}
+	defer releaseAcct()
+
+	// Share the global MPCitH-VE concurrency cap with RPC uploads so P2P peers
+	// cannot saturate CPU; saturation returns soft errPQUploadBusy without
+	// disconnecting honest relaying peers.
+	releaseSem, err := eth.APIBackend.acquirePQVerifySem(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSem()
+
 	committee, err := eth.APIBackend.getPQCommitteeByRound(context.Background(), pkt.Epoch)
 	if err != nil {
 		return nil, err
 	}
 	env, cache, verifiedHash, err := antimev.PQVerifySidecar(committee, pkt.Raw, envCtx)
 	if err != nil {
+		eth.APIBackend.markBadPQSidecar(badKey)
 		return nil, fmt.Errorf("%w: %w", errPQPeerMisbehavior, err)
 	}
-	if verifiedHash != pkt.Hash() {
+	if verifiedHash != pktHash {
+		eth.APIBackend.markBadPQSidecar(badKey)
 		return nil, fmt.Errorf("%w: %w", errPQPeerMisbehavior, antimev.ErrInvalidPQEnvelope)
 	}
-	sender := common.BytesToAddress(envCtx.Sender[:])
 	rawCopy := make([]byte, len(pkt.Raw))
 	copy(rawCopy, pkt.Raw)
 	sigCopy := make([]byte, len(pkt.AuthSig))
