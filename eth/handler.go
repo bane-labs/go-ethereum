@@ -232,6 +232,9 @@ type handler struct {
 	deferredPQTxs     map[common.Hash]deferredPQTx
 	deferredBySidecar map[common.Hash]map[common.Hash]struct{}
 
+	pqFetchMu  sync.Mutex
+	pqFetching map[common.Hash]time.Time
+
 	txsCh        chan core.NewTxsEvent
 	txsSub       event.Subscription
 	blockRange   *blockRangeState

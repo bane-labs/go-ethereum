@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/antimev"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
@@ -66,6 +67,8 @@ type EthAPIBackend struct {
 
 	pqVerifySemOnce sync.Once
 	pqVerifySem     chan struct{}
+	pqBadCacheOnce  sync.Once
+	pqBadCache      *lru.Cache[common.Hash, struct{}]
 	pqFailMu        sync.Mutex
 	pqFailUntil     map[common.Address]time.Time
 }
